@@ -24,6 +24,7 @@ COMMANDS = {
     "init": "Initialize the Google Sheets schema.",
     "bootstrap": "Import India employer evidence and resolve one resumable backlog batch.",
     "discover": "Discover companies independently of job monitoring.",
+    "lead-scan": "Validate official vacancy links from a local CSV or saved alert.",
     "scan": "Scan companies for vacancies.",
     "run": "Run scheduled discovery, scans, and notifications.",
     "test-telegram": "Send a Telegram test notification.",
@@ -38,12 +39,28 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="jobradar", description=__doc__)
     parser.add_argument("--config", type=Path, help="Path to a TOML configuration override.")
     commands = parser.add_subparsers(dest="command", required=True)
+    benchmark = commands.add_parser("benchmark", help="Compare a verified market sample with a Sheets CSV export.")
+    benchmark.add_argument("reference", type=Path)
+    benchmark.add_argument("results", type=Path)
     commands.add_parser("doctor", help="Validate local settings and credential presence.")
     for name, help_text in COMMANDS.items():
         command = commands.add_parser(name, help=help_text)
-        if name in {"run", "bootstrap"}:
+        if name in {"run", "bootstrap", "scan", "lead-scan"}:
             command.add_argument("--dry-run", action="store_true", help="Disable Sheets writes and Telegram sends.")
+        if name == "lead-scan":
+            command.add_argument("file", type=Path)
     args = parser.parse_args(argv)
+
+    if args.command == "benchmark":
+        from jobradar.benchmark import report
+
+        try:
+            result = report(args.reference, args.results)
+        except (OSError, ValueError) as error:
+            print(f"Benchmark failed: {str(error) if isinstance(error, ValueError) else 'Unable to read CSV input.'}", file=sys.stderr)
+            return 2
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
 
     try:
         settings = load_settings(args.config)
@@ -142,8 +159,18 @@ def operate(args, credentials, sender, dry_run):
         issues = credentials.issues(notifications_enabled=True, sheets_enabled=False)
         if issues:
             raise ConfigurationError(" ".join(issues))
+    lead_urls = None
+    if args.command == "lead-scan":
+        from jobradar.leads import read_leads
+
+        try:
+            lead_urls = read_leads(args.file)
+        except (OSError, ValueError, LookupError, TypeError):
+            print("Unable to load lead file. Use a local .eml or CSV with an official_url column.", file=sys.stderr)
+            return 2
     summary = asyncio.run(execute(store, settings, args.command, credentials.sheet_id,
-                                  sender=None if args.command == "bootstrap" else sender, dry_run=dry_run))
+                                  sender=None if args.command == "bootstrap" else sender, dry_run=dry_run,
+                                  lead_urls=lead_urls))
     print(json.dumps(summary, ensure_ascii=False))
     return 1 if summary["Notification Status"].split(", ")[-1] != "0 failed" else 0
 

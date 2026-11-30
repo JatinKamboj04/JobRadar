@@ -27,7 +27,7 @@ INDIA_ENGINEERING_PATTERNS = {
     "Pune": re.compile(r"\b(?:pune|hinjawadi|hinjewadi|pimpri[- ]chinchwad)\b", re.I),
     "Bengaluru": re.compile(r"\b(?:bengaluru|bangalore)\b", re.I),
 }
-OFFICIAL_PLATFORMS = {"greenhouse", "lever", "ashby", "smartrecruiters", "recruitee", "workable", "teamtailor", "jsonld"}
+OFFICIAL_PLATFORMS = {"greenhouse", "lever", "ashby", "smartrecruiters", "recruitee", "workable", "teamtailor", "jsonld", "personio", "employer_feed"}
 
 
 def timestamp(value):
@@ -425,7 +425,7 @@ def _retention(store, now, days):
             for start, end in reversed(expired)]
 
 
-async def execute(store, settings, command, sheet_id, sender=None, dry_run=False, http=None, now=None):
+async def execute(store, settings, command, sheet_id, sender=None, dry_run=False, http=None, now=None, lead_urls=None):
     now = now or datetime.now(UTC)
     polling = settings.polling
     http = http or HTTP(polling.concurrency, polling.request_timeout_seconds, polling.per_domain_interval_seconds,
@@ -456,6 +456,7 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
     matches_before_freshness = 0
     matches_after_freshness = 0
     rejection_examples = {}
+    match_examples = []
     deferred = 0
     policy_blocked = 0
     detail_budget = polling.greenhouse_detail_budget
@@ -548,7 +549,7 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
                     job = replace(job, description=state["Description"])
                 elif job.official_apply_url and all(
                     reason == "Outside preferred cities" and job.work_mode.value == "unknown"
-                    for reason in exclusions(enrich(job), company, settings.profile)
+                    for reason in exclusions(enrich(job), company, settings.profile, preliminary=True)
                 ):
                     if board_budget <= 0:
                         deferred += 1
@@ -611,6 +612,13 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
                                          "publication_source": job.publication_source, "date_precision": precision,
                                          "reason": age_reason})
             if dry_run:
+                if accepted and len(match_examples) < 12:
+                    match_examples.append({
+                        "company": sanitized_label(company.name), "title": sanitized_label(job.title),
+                        "location": sanitized_label(job.location), "work_mode": job.work_mode.value,
+                        "freshness": age, "ats": job.ats_platform, "experience_min": job.minimum_experience,
+                        "experience_max": job.maximum_experience, "publication_source": job.publication_source,
+                    })
                 for reason in reasons:
                     samples = rejection_examples.setdefault(reason, [])
                     if len(samples) < 3:
@@ -628,6 +636,53 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
             if key and job.ats_platform in OFFICIAL_PLATFORMS:
                 seen.add(key)
         return complete, cursor
+
+    # Protect due job retrieval from directory and unresolved-employer work.
+    request_before_scan = getattr(http, "remaining", None)
+    if command in {"scan", "run", "verify-jobs"}:
+        for company, jobs, error in await results(
+            due_list("active", polling.scan_budget),
+            lambda item: adapter_for(item).fetch(item, http, now),
+        ):
+            scanned += 1
+            if error:
+                failed(company, error, polling.job_minutes, "scan")
+                continue
+            provider_success[company.ats_platform or "unknown"] += 1
+            complete, cursor = await record(jobs, company)
+            partial_scans += not complete or company.ats_platform in {"jsonld", "teamtailor", "employer_feed", "personio"}
+            verify = (complete and check_closure and company.ats_platform not in {"jsonld", "teamtailor", "employer_feed", "personio"}
+                      and (company.last_closure_at is None or company.last_closure_at <= closure_cutoff))
+            registry.save(replace(registry.companies[company.company_id], last_scanned_at=now, active_jobs=len(jobs), detail_cursor=cursor,
+                                  last_closure_at=now if verify else company.last_closure_at,
+                                  next_scan_at=now + timedelta(minutes=interval(company, jobs)),
+                                  consecutive_failures=0, last_error=None))
+            if verify:
+                verified.add(company.company_id)
+    scan_requests = (request_before_scan - http.remaining if request_before_scan is not None else None)
+
+    lead_metrics = Counter()
+    if command == "lead-scan":
+        from jobradar.leads import fetch_lead, owner
+
+        for url in lead_urls or ():
+            lead_metrics["submitted"] += 1
+            company = owner(url, registry.companies.values())
+            if company is None:
+                lead_metrics["unverified_owner"] += 1
+                continue
+            try:
+                jobs = await fetch_lead(company, http, now, url)
+            except BudgetExceeded:
+                lead_metrics["deferred"] += 1
+                continue
+            except SourceError as error:
+                errors += 1
+                stage_errors[f"lead:{type(error).__name__}"] += 1
+                lead_metrics["failed"] += 1
+                continue
+            lead_metrics["verified_vacancies"] += len(jobs)
+            await record(jobs, company)
 
     if command in {"run", "discover", "bootstrap"}:
         before = len(registry.companies)
@@ -752,31 +807,12 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
                 jobs_by_ats.update(job.ats_platform or "unknown" for job in jobs)
                 provider_success[resolved.ats_platform or "unknown"] += 1
 
-    if command in {"scan", "run", "verify-jobs"}:
-        for company, jobs, error in await results(
-            due_list("active", polling.scan_budget),
-            lambda item: adapter_for(item).fetch(item, http, now),
-        ):
-            scanned += 1
-            if error:
-                failed(company, error, polling.job_minutes, "scan")
-                continue
-            provider_success[company.ats_platform or "unknown"] += 1
-            complete, cursor = await record(jobs, company)
-            partial_scans += not complete
-            verify = (complete and check_closure and company.ats_platform not in {"jsonld", "teamtailor"}
-                      and (company.last_closure_at is None or company.last_closure_at <= closure_cutoff))
-            registry.save(replace(registry.companies[company.company_id], last_scanned_at=now, active_jobs=len(jobs), detail_cursor=cursor,
-                                  last_closure_at=now if verify else company.last_closure_at,
-                                  next_scan_at=now + timedelta(minutes=interval(company, jobs)),
-                                  consecutive_failures=0, last_error=None))
-            if verify:
-                verified.add(company.company_id)
+    if command == "run":
         for company, jobs in discovered_batches:
             scanned += 1
             provider_success[company.ats_platform or "unknown"] += 1
             complete, cursor = await record(jobs, company)
-            partial_scans += not complete
+            partial_scans += not complete or company.ats_platform in {"jsonld", "teamtailor", "employer_feed", "personio"}
             registry.save(replace(registry.companies[company.company_id], detail_cursor=cursor))
 
     if command == "run":
@@ -837,6 +873,7 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
         "jobs_fetched_by_ats": dict(jobs_by_ats), "jobs_fetched_by_employer": dict(jobs_by_employer),
         "publication_availability": dict(publication_availability), "freshness_rejections": age_examples,
         "matching_after_freshness": matches_after_freshness,
+        "active_scan_requests": scan_requests, "manual_leads": dict(lead_metrics),
         "complete_scans": sum(provider_success.values()) - partial_scans,
         "errors_by_stage": {key: value for key, value in stage_errors.items() if value},
         "matching_before_freshness": matches_before_freshness,
@@ -851,6 +888,7 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
     })
     if dry_run:
         coverage["rejection_examples"] = rejection_examples
+        coverage["match_examples"] = match_examples
     finish = datetime.now(UTC)
     summary = {
         "Execution ID": uuid4().hex, "Started": format_timestamp(now), "Finished": format_timestamp(finish),

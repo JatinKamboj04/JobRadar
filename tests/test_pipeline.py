@@ -121,7 +121,7 @@ class MatchingTests(unittest.TestCase):
         self.assertEqual(remote_eligibility("", "", ["DE", "US"]), RemoteEligibility.RESTRICTED)
 
     def test_eligibility_is_independent_of_scoring(self):
-        for title in ("Senior Software Engineer", "SDE-2", "Member of Technical Staff", "Platform Engineer"):
+        for title in ("Senior Software Engineer", "SDE-2", "Member of Technical Staff"):
             with self.subTest(title=title):
                 self.assertEqual(exclusions(enrich(opportunity(title=title)), COMPANY, SETTINGS.profile), [])
         for title in ("Staff Software Engineer", "Frontend Software Engineer", "Backend Intern", "Sales Director"):

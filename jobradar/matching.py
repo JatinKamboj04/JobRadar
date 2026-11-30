@@ -43,7 +43,23 @@ REQUIRED = re.compile(r"\b(required|requirements|qualifications|must have|essent
 PREFERRED = re.compile(r"\b(preferred|nice to have|bonus|desirable|a plus|good to have)\b", re.I)
 HARD_LOCATION = re.compile(r"\b(?:only|must (?:be|live|reside|work)|limited to|restricted to|must currently be)\b", re.I)
 GEO_PREFIX = re.compile(r"\b(?:candidates|applicants|eligible|hiring|resid(?:e|ency)|work (?:fully )?remotely|remote (?:only )?(?:from|within|in)|based|located|based applicants)\b", re.I)
-OTHER_ROLES = re.compile(r"\b(?:sdet|test automation|quality assurance|software test engineer|solutions architect|sales engineer|account executive|account manager|technical support|embedded|firmware)\b", re.I)
+OTHER_ROLES = re.compile(
+    r"\b(?:sdet|test automation|quality assurance|software (?:test engineer|engineer in test)|"
+    r"qa engineer|solutions architect|sales engineer|account executive|account manager|"
+    r"technical support|embedded|firmware|mobile (?:software )?(?:engineer|developer)|"
+    r"(?:android|ios|react native|flutter) (?:engineer|developer)|"
+    r"devops|site reliability|sre|data engineer(?:ing)?|data scientist)\b", re.I
+)
+APPLICATION_WORK = re.compile(
+    r"\b(?:backend|back[- ]end|spring boot|application (?:development|services)|"
+    r"(?:build|develop|design|implement|own)\w* (?:[\w-]+ ){0,4}(?:apis|microservices|backend services))\b", re.I
+)
+MANDATORY_STACK = re.compile(
+    r"\b(?:must (?:have|know|be proficient in)|mandatory|requires? (?:strong |proven )?experience (?:with|in))"
+    r"[^.!;\n]{0,85}\b(?:golang|go|python|rust|ruby|php|node\.js|c#|c\+\+)\b", re.I
+)
+JAVA_STACK = re.compile(r"\b(?:java|spring(?: boot| framework)?|jdk)\b", re.I)
+
 
 
 def experience(description):
@@ -149,7 +165,7 @@ def _city(city, location):
     return any(_word(name, location) for name in (city, *CITY_ALIASES.get(city.casefold(), ())))
 
 
-def exclusions(job, company, profile):
+def exclusions(job, company, profile, *, preliminary=False):
     reasons = []
     title = job.title
     excluded = EXCLUDED_TITLE.search(title)
@@ -157,10 +173,16 @@ def exclusions(job, company, profile):
         "Intern", "Fresher", "Frontend-only", "Non-engineering", "Staff Engineer", "Principal Engineer", "Director",
     }
     if (not ROLE.search(title) and not any(_word(role, title) for role in profile.target_roles)
-            or OTHER_ROLES.search(title) and not BACKEND.search(title)
+            or OTHER_ROLES.search(title)
             or any(_word(role, title) for role in custom_roles)
             or excluded and not (FRONTEND.fullmatch(excluded.group()) and BACKEND.search(title))):
         reasons.append("Role outside target engineering scope")
+    if not preliminary and not reasons:
+        if re.search(r"\bplatform engineer", title, re.I) and not re.search(r"\b(?:back[- ]?end|java)\b", title, re.I) \
+                and not APPLICATION_WORK.search(job.description):
+            reasons.append("Platform role lacks backend application responsibilities")
+        elif MANDATORY_STACK.search(job.description) and not JAVA_STACK.search(title + "\n" + job.description):
+            reasons.append("Mandatory stack does not include Java")
     if re.search(r"\bintern(?:ship)?\b", job.employment_type or "", re.I):
         reasons.append("Internship")
     if company.company_type in profile.excluded_company_types:

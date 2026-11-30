@@ -21,5 +21,9 @@
   {"name": "Smartsheet", "website": "https://www.smartsheet.com/", "career": "https://job-boards.greenhouse.io/smartsheet", "locations": ["Bengaluru"], "type": "saas", "evidence": "https://job-boards.greenhouse.io/smartsheet/jobs/8418847"},
   {"name": "Machinify India", "website": "https://www.machinify.com/", "career": "https://job-boards.greenhouse.io/machinify-india", "locations": ["Bengaluru"], "type": "product", "evidence": "https://job-boards.greenhouse.io/machinify-india/jobs/4473702009"},
   {"name": "Sonatus", "website": "https://www.sonatus.com/", "career": "https://job-boards.greenhouse.io/sonatus", "locations": ["Pune"], "type": "product", "evidence": "https://job-boards.greenhouse.io/sonatus"},
-  {"name": "Conga", "website": "https://conga.com/", "career": "https://job-boards.greenhouse.io/conga", "locations": ["Bengaluru"], "type": "saas", "evidence": "https://job-boards.greenhouse.io/conga/jobs/5066150007"}
+  {"name": "Conga", "website": "https://conga.com/", "career": "https://job-boards.greenhouse.io/conga", "locations": ["Bengaluru"], "type": "saas", "evidence": "https://job-boards.greenhouse.io/conga/jobs/5066150007"},
+  {"name": "Mindtickle", "website": "https://www.mindtickle.com/", "career": "https://jobs.lever.co/mindtickle", "locations": ["Pune", "Bengaluru"], "type": "saas", "evidence": "https://jobs.lever.co/mindtickle/?location=Bengaluru%2C+Karnataka"},
+  {"name": "Neuron7.ai", "website": "https://www.neuron7.ai/", "career": "https://jobs.lever.co/neuron7", "locations": ["Bengaluru"], "type": "saas", "evidence": "https://jobs.lever.co/neuron7?location=Bengaluru"},
+  {"name": "Zimperium", "website": "https://www.zimperium.com/", "career": "https://jobs.lever.co/zimperium", "locations": ["Bengaluru"], "type": "product", "evidence": "https://jobs.lever.co/zimperium/6b50bb8b-2a86-4e93-8c17-39b66f3e0789"},
+  {"name": "Saviynt", "website": "https://saviynt.com/", "career": "https://saviynt.com/careers", "locations": ["Bengaluru"], "type": "product", "evidence": "https://saviynt.com/careers"}
 ]

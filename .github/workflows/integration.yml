@@ -11,6 +11,10 @@ on:
         description: Persist one India-first employer enrichment batch in Sheets
         type: boolean
         default: false
+      market_scan:
+        description: Scan verified employers in read-only mode after optional backfill
+        type: boolean
+        default: false
       write_opportunities:
         description: Append eligible live jobs after validation
         type: boolean
@@ -76,6 +80,12 @@ jobs:
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
           GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
         run: python -m jobradar bootstrap
+      - name: Read-only market acquisition validation
+        if: inputs.market_scan
+        env:
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+        run: python -m jobradar scan --dry-run
       - name: Append live opportunities
         if: inputs.write_opportunities
         env:

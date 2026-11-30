@@ -9,6 +9,7 @@ from urllib.parse import urljoin, urlsplit
 from jobradar.adapters import (
     PUBLIC_ADAPTER, STRUCTURED_ADAPTER, Document, board, identifier, normalized, optional_url, query, text,
 )
+from jobradar.feeds import EMPLOYER_FEED
 from jobradar.http import BudgetExceeded, SourceError
 from jobradar.matching import ROLE, remote_eligibility
 from jobradar.models import Company, RemoteEligibility, WorkMode
@@ -202,6 +203,20 @@ async def resolve(company, http, now):
                 continue
             return replace(resolved, monitoring_status="active"), jobs
         if response and first_party(candidate):
+            for href in page.job_feeds[:2]:
+                endpoint = optional_url(urljoin(candidate, href))
+                if not endpoint or urlsplit(endpoint).hostname != urlsplit(candidate).hostname:
+                    continue
+                resolved = replace(company, career_page=candidate, ats_platform="employer_feed",
+                                   ats_endpoint=endpoint, company_type=category or "unknown")
+                try:
+                    jobs = await EMPLOYER_FEED.fetch(resolved, http, now)
+                except BudgetExceeded:
+                    raise
+                except SourceError as error:
+                    last_error = error
+                    continue
+                return replace(resolved, monitoring_status="active"), jobs
             resolved = replace(company, career_page=candidate, ats_platform="jsonld", ats_endpoint=candidate,
                                company_type=category or "unknown")
             try:
@@ -225,6 +240,8 @@ async def resolve(company, http, now):
 
 
 def adapter_for(company):
+    if company.ats_platform == "employer_feed":
+        return EMPLOYER_FEED
     return STRUCTURED_ADAPTER if company.ats_platform == "jsonld" else PUBLIC_ADAPTER
 
 

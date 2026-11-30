@@ -64,10 +64,16 @@ class Document(HTMLParser):
         self.script = None
         self.anchor = None
         self.anchors = []
+        self.job_feeds = []
         self.feed(html)
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
+        if (tag == "link" and attrs.get("href") and attrs.get("type", "").lower()
+                in {"application/rss+xml", "application/atom+xml"}
+                and "alternate" in attrs.get("rel", "").lower().split()
+                and re.search(r"job|career|vacanc|recruit", attrs.get("title", "") + " " + attrs["href"], re.I)):
+            self.job_feeds.append(attrs["href"])
         if tag == "a" and attrs.get("href"):
             self.anchor = (attrs["href"], [])
         if tag in {"a", "iframe", "link"}:
@@ -138,6 +144,8 @@ def board(candidate):
         return "recruitee", f"https://{host}/api/offers"
     if re.fullmatch(r"[a-z0-9-]+\.teamtailor\.com", host) and host != "www.teamtailor.com":
         return "teamtailor", f"https://{host}/jobs.rss"
+    if re.fullmatch(r"[a-z0-9-]+\.jobs\.personio\.(?:de|com)", host):
+        return "personio", f"https://{host}/xml?language=en"
     if valid_slug and host == "apply.workable.com":
         return "workable", f"https://www.workable.com/api/accounts/{slug}?details=true"
     if re.fullmatch(r"[a-z0-9-]+\.workable\.com", host) and host not in {"www.workable.com", "apply.workable.com"}:
@@ -193,7 +201,8 @@ def normalized(company, now, raw_id, title, description, location, source, apply
         calendar_date, published_at = None, None
     publication_sources = {"greenhouse": "Greenhouse inventory first_published",
                            "teamtailor": "Employer JobPosting datePosted",
-                           "jsonld": "Employer JobPosting datePosted"}
+                           "jsonld": "Employer JobPosting datePosted",
+                           "employer_feed": "Employer JobPosting datePosted"}
     return Job(
         job_id=identifier(company.company_id, company.ats_platform or "", raw_id),
         company_id=company.company_id, company_name=company.name, title=title.strip()[:500],
@@ -208,6 +217,26 @@ def normalized(company, now, raw_id, title, description, location, source, apply
     )
 
 
+def lever_fields(item):
+    categories = item.get("categories") or {}
+    if not isinstance(categories, dict):
+        raise ResponseParseError("Unexpected Lever categories.")
+    locations = categories.get("allLocations") or []
+    if not isinstance(locations, list):
+        raise ResponseParseError("Unexpected Lever location list.")
+    sections = item.get("lists") or []
+    if not isinstance(sections, list):
+        raise ResponseParseError("Unexpected Lever description sections.")
+    description = "\n".join(filter(None, [
+        text(item.get("descriptionPlain") or item.get("description")),
+        *(text(section.get("content")) for section in sections if isinstance(section, dict)),
+        text(item.get("additionalPlain") or item.get("additional")),
+    ]))
+    location = ", ".join(dict.fromkeys(filter(None, [text(categories.get("location")), *map(text, locations)])))
+    return (item.get("id"), item.get("text"), description, location, item.get("hostedUrl"),
+            item.get("applyUrl"), None, None, categories.get("commitment"), mode_of(item.get("workplaceType")))
+
+
 class PublicBoard:
     async def fetch(self, company, http, now):
         platform, endpoint = company.ats_platform, company.ats_endpoint
@@ -219,6 +248,10 @@ class PublicBoard:
         }:
             raise BoardConfigurationError("Board endpoint does not match its career link.")
         endpoint = expected[1]
+        if platform == "personio":
+            from jobradar.feeds import personio_jobs
+
+            return await personio_jobs(company, http, now)
         if platform == "teamtailor":
             return await rss_jobs(company, http, now)
         if platform == "lever":
@@ -262,13 +295,7 @@ class PublicBoard:
                           (item.get("location") or {}).get("name"), link, link,
                           item.get("first_published"), item.get("updated_at"))
             elif platform == "lever":
-                categories = item.get("categories") or {}
-                fields = (item.get("id"), item.get("text"), "\n".join(filter(None, [
-                    text(item.get("descriptionPlain") or item.get("description")),
-                    *(text(section.get("content")) for section in item.get("lists", []) if isinstance(section, dict)),
-                    text(item.get("additionalPlain") or item.get("additional")),
-                ])), categories.get("location"), item.get("hostedUrl"), item.get("applyUrl"),
-                          None, None, categories.get("commitment"), mode_of(item.get("workplaceType")))
+                fields = lever_fields(item)
             elif platform == "ashby":
                 if item.get("isListed") is False:
                     continue
@@ -403,6 +430,35 @@ async def sitemap_jobs(http, host):
     return links
 
 
+def document_jobs(company, now, url, page):
+    host = urlsplit(url).hostname
+    for item in structured_jobs(page.structured):
+        _, expiration = parse_publication(item.get("validThrough"))
+        if expiration and expiration <= now:
+            continue
+        location = item.get("jobLocation")
+        locations = location if isinstance(location, list) else [location]
+        cities = []
+        for entry in locations:
+            address = entry.get("address") if isinstance(entry, dict) else None
+            if isinstance(address, dict):
+                cities.extend(text(address.get(key)) for key in ("addressLocality", "addressRegion"))
+                cities.append(country_label(address.get("addressCountry")))
+        requirements = item.get("applicantLocationRequirements")
+        requirements = requirements if isinstance(requirements, list) else [requirements]
+        cities.extend(text(entry.get("name")) for entry in requirements if isinstance(entry, dict))
+        identity = item.get("identifier")
+        identity = identity.get("value") if isinstance(identity, dict) else identity
+        target = optional_url(urljoin(url, text(item.get("url")))) or url
+        if urlsplit(target).hostname != host:
+            target = url
+        job = normalized(company, now, identity or target, item.get("title"), item.get("description"),
+                         ", ".join(dict.fromkeys(filter(None, cities))), target, target,
+                         item.get("datePosted"), item.get("dateModified"), item.get("employmentType"),
+                         WorkMode.REMOTE if item.get("jobLocationType") == "TELECOMMUTE" else None)
+        yield job
+
+
 class StructuredBoard:
     async def fetch(self, company, http, now):
         root = await http.get(company.career_page)
@@ -428,30 +484,7 @@ class StructuredBoard:
                 raise SourceError("Job detail redirected outside the employer host.")
             pages.append((response.url, Document(response.body.decode("utf-8", "replace"))))
         for url, page in pages:
-            for item in structured_jobs(page.structured):
-                _, expiration = parse_publication(item.get("validThrough"))
-                if expiration and expiration <= now:
-                    continue
-                location = item.get("jobLocation")
-                locations = location if isinstance(location, list) else [location]
-                cities = []
-                for entry in locations:
-                    address = entry.get("address") if isinstance(entry, dict) else None
-                    if isinstance(address, dict):
-                        cities.extend(text(address.get(key)) for key in ("addressLocality", "addressRegion"))
-                        cities.append(country_label(address.get("addressCountry")))
-                requirements = item.get("applicantLocationRequirements")
-                requirements = requirements if isinstance(requirements, list) else [requirements]
-                cities.extend(text(entry.get("name")) for entry in requirements if isinstance(entry, dict))
-                identity = item.get("identifier")
-                identity = identity.get("value") if isinstance(identity, dict) else identity
-                target = optional_url(urljoin(url, text(item.get("url")))) or url
-                if urlsplit(target).hostname != host:
-                    target = url
-                job = normalized(company, now, identity or target, item.get("title"), item.get("description"),
-                                 ", ".join(dict.fromkeys(filter(None, cities))), target, target,
-                                 item.get("datePosted"), item.get("dateModified"), item.get("employmentType"),
-                                 WorkMode.REMOTE if item.get("jobLocationType") == "TELECOMMUTE" else None)
+            for job in document_jobs(company, now, url, page):
                 jobs[job.job_id] = job
         if not jobs:
             raise SourceError("No JobPosting records found on the structured career page.")
