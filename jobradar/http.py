@@ -137,27 +137,30 @@ def parse_robots(body, path):
 
 
 class HTTP:
-    def __init__(self, concurrency, timeout, interval, transport=_transport, *, budget=300, deadline=420):
+    def __init__(self, concurrency, timeout, interval, transport=_transport, *, budget=300, deadline=420,
+                 clock=time.monotonic, sleep=asyncio.sleep):
         self.limit = asyncio.Semaphore(concurrency)
         self.timeout = timeout
         self.interval = interval
         self.transport = transport
+        self.clock = clock
+        self.sleep = sleep
         self.locks = {}
         self.robots_locks = {}
         self.last = {}
         self.robots = {}
         self.remaining = budget
-        self.deadline = time.monotonic() + deadline
+        self.deadline = self.clock() + deadline
         self.cache = {}
 
     def check_budget(self):
-        if self.remaining <= 0 or time.monotonic() >= self.deadline:
+        if self.remaining <= 0 or self.clock() >= self.deadline:
             raise BudgetExceeded("Public request budget exhausted for this execution.")
 
     async def _pause(self, seconds):
-        if time.monotonic() + seconds >= self.deadline:
+        if self.clock() + seconds >= self.deadline:
             raise BudgetExceeded("Public request deadline would be exceeded.")
-        await asyncio.sleep(seconds)
+        await self.sleep(seconds)
 
     async def _request(self, url, headers=None, delay=0):
         host = public_url(url).hostname
@@ -166,15 +169,17 @@ class HTTP:
             attempts = 1 if host == "remotive.com" else 3
             for attempt in range(attempts):
                 self.check_budget()
-                pause = max(self.interval, delay) - (time.monotonic() - self.last.get(host, 0))
-                if pause > 0:
-                    await self._pause(pause)
+                previous_start = self.last.get(host)
+                if previous_start is not None:
+                    pause = previous_start + max(self.interval, delay) - self.clock()
+                    if pause > 0:
+                        await self._pause(pause)
                 try:
                     async with self.limit:
                         self.check_budget()
                         self.remaining -= 1
-                        self.last[host] = time.monotonic()
-                        response = await asyncio.to_thread(self.transport, url, min(self.timeout, max(.1, self.deadline - time.monotonic())), headers or {})
+                        self.last[host] = self.clock()
+                        response = await asyncio.to_thread(self.transport, url, min(self.timeout, max(.1, self.deadline - self.clock())), headers or {})
                 except BudgetExceeded:
                     raise
                 except SourceError:

@@ -13,7 +13,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from jobradar.adapters import PUBLIC_ADAPTER, STRUCTURED_ADAPTER, board, canonical_url
 from jobradar.config import load_settings
 from jobradar.discovery import company_candidate, directory, employer_name, remote_feed
-from jobradar.http import HTTP, Response, SourceError, _transport, parse_robots, public_url
+from jobradar.http import BudgetExceeded, HTTP, Response, SourceError, _transport, parse_robots, public_url
 from jobradar.matching import enrich, exclusions, experience, priority, remote_eligibility, score
 from jobradar.models import Company, Job, JobStatus, RemoteEligibility, WorkMode
 from jobradar.pipeline import Opportunities, Registry, company_row, execute, identity_keys, job_row
@@ -314,29 +314,55 @@ class HTTPTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_rate_limiting_and_conditional_requests(self):
         calls = []
+        now = 0
+
+        async def advance(seconds):
+            nonlocal now
+            now += seconds
 
         def transport(url, timeout, headers):
-            calls.append((url, headers.copy()))
+            calls.append((url, now, headers.copy()))
             if url.endswith("robots.txt"):
-                return Response(404, {}, b"", url)
+                return Response(200, {}, b"User-agent: *\nCrawl-delay: 3", url)
             if headers:
                 return Response(304, {}, b"", url)
-            return Response(200, {"etag": "123"}, b"{}", url)
+            return Response(200, {"etag": "123"}, b'{"jobs": [1]}', url)
 
-        http = HTTP(2, 2, 1000, transport, deadline=5000)
-        with patch("jobradar.http.asyncio.sleep", new_callable=AsyncMock) as delay:
-            await http.json("https://example.com/data")
-            await http.json("https://example.com/data")
-        self.assertEqual(len(delay.await_args_list), 2)
-        self.assertEqual(calls[-1][1], {"If-None-Match": "123"})
+        delay = AsyncMock(side_effect=advance)
+        http = HTTP(2, 2, 2, transport, budget=5, clock=lambda: now, sleep=delay)
+        endpoint = "https://example.com/data"
+        self.assertEqual(await http.json(endpoint), {"jobs": [1]})
+        self.assertEqual(await http.json(endpoint), {"jobs": [1]})
+        self.assertEqual([call.args for call in delay.await_args_list], [(3,), (3,)])
+        self.assertEqual(calls, [
+            ("https://example.com/robots.txt", 0, {}),
+            (endpoint, 3, {}),
+            (endpoint, 6, {"If-None-Match": "123"}),
+        ])
+
+        other = "https://other.example/data"
+        self.assertEqual(await http.json(other), {"jobs": [1]})
+        self.assertEqual(calls[3:], [
+            ("https://other.example/robots.txt", 6, {}),
+            (other, 9, {}),
+        ])
+        with self.assertRaises(BudgetExceeded):
+            await http.json(endpoint)
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(delay.await_count, 3)
 
     async def test_timeout_retry_and_malformed_json(self):
         transport = Mock(side_effect=[Response(404, {}, b"", ""), SourceError("Timed out"),
                                       Response(200, {}, b"<bad>", "https://example.com/")])
-        http = HTTP(1, 2, 0, transport)
-        with patch("jobradar.http.asyncio.sleep", new_callable=AsyncMock):
-            with self.assertRaisesRegex(SourceError, "malformed JSON"):
-                await http.json("https://example.com/")
+        now = 0
+
+        async def advance(seconds):
+            nonlocal now
+            now += seconds
+
+        http = HTTP(1, 2, 0, transport, clock=lambda: now, sleep=advance)
+        with self.assertRaisesRegex(SourceError, "malformed JSON"):
+            await http.json("https://example.com/")
         self.assertEqual(transport.call_count, 3)
 
     async def test_redirect_revalidates_destination(self):
