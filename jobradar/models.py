@@ -52,6 +52,9 @@ class Company:
     discovery_evidence: str | None = None
     detail_cursor: str = ""
     last_resolution_at: datetime | None = None
+    india_engineering_locations: tuple[str, ...] = ()
+    verification_status: str = "lead"
+    india_remote_evidence: bool = False
 
     def __post_init__(self) -> None:
         if not 0 <= self.discovery_confidence <= 1:
@@ -76,6 +79,7 @@ class Job:
     maximum_experience: float | None = None
     posted_date: date | None = None
     published_at: datetime | None = None
+    publication_source: str | None = None
     source_updated_at: datetime | None = None
     added_at: datetime | None = None
     company_added_at: datetime | None = None

@@ -7,6 +7,10 @@ on:
         description: Probe live India discovery sources
         type: boolean
         default: false
+      bootstrap_backfill:
+        description: Persist one India-first employer enrichment batch in Sheets
+        type: boolean
+        default: false
       write_opportunities:
         description: Append eligible live jobs after validation
         type: boolean
@@ -66,6 +70,12 @@ jobs:
       - name: Check India discovery sources
         if: inputs.probe_india
         run: python -m jobradar probe-india
+      - name: Backfill India-first employer registry
+        if: inputs.bootstrap_backfill
+        env:
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+        run: python -m jobradar bootstrap
       - name: Append live opportunities
         if: inputs.write_opportunities
         env:

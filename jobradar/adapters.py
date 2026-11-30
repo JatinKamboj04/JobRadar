@@ -156,7 +156,8 @@ async def greenhouse_detail(job, company, http, now):
     if published_at and published_at > now:
         calendar_date, published_at = None, None
     return replace(job, description=Document(detail["content"]).plain[:40000],
-                   posted_date=calendar_date or job.posted_date, published_at=published_at or job.published_at)
+                   posted_date=calendar_date or job.posted_date, published_at=published_at or job.published_at,
+                   publication_source="Greenhouse detail first_published" if calendar_date else job.publication_source)
 
 
 class BoardConfigurationError(SourceError):
@@ -190,13 +191,18 @@ def normalized(company, now, raw_id, title, description, location, source, apply
     calendar_date, published_at = parse_publication(publication)
     if published_at and published_at > now:
         calendar_date, published_at = None, None
+    publication_sources = {"greenhouse": "Greenhouse inventory first_published",
+                           "teamtailor": "Employer JobPosting datePosted",
+                           "jsonld": "Employer JobPosting datePosted"}
     return Job(
         job_id=identifier(company.company_id, company.ats_platform or "", raw_id),
         company_id=company.company_id, company_name=company.name, title=title.strip()[:500],
         description=Document(text(description)).plain[:40000], location=text(location).strip()[:500] or None,
         source_url=source, official_apply_url=optional_url(apply), first_detected_at=now,
         company_added_at=company.added_at, ats_platform=company.ats_platform, ats_job_id=raw_id,
-        posted_date=calendar_date, published_at=published_at, source_updated_at=updated(modification),
+        posted_date=calendar_date, published_at=published_at,
+        publication_source=publication_sources.get(company.ats_platform) if calendar_date else None,
+        source_updated_at=updated(modification),
         employment_type=text(employment) or None, status=JobStatus.OPEN, last_verified_at=now,
         work_mode=mode or WorkMode.UNKNOWN,
     )

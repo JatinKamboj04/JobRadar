@@ -14,7 +14,7 @@ STATE = "Monitoring State"
 
 HEADERS = {
     JOBS: "Job ID|Company|Job Title|Location|Work Mode|Remote Eligibility|Experience Required|Job Posted Date|Job First Detected|Job Added Date|Company Added Date|Match Score|Priority|Matching Skills|Missing Skills|Match Explanation|Official Apply Link|Source URL|ATS Platform|Job Status|Last Verified|Application Status|Applied Date|Referral Status|Notes|Freshness",
-    COMPANIES: "Company ID|Company Name|Official Website|Career Page|ATS Platform|ATS Endpoint|Company Type|Discovery Source|Discovery Confidence|Company Added Date|Last Scanned|Next Scan|Active Jobs|Consecutive Failures|Monitoring Status|Last Error|Last Closure Verification|Geography|Classification Confidence|Monitoring Tier|Discovery Evidence|Classification Review|Detail Cursor|Last Resolution Attempt",
+    COMPANIES: "Company ID|Company Name|Official Website|Career Page|ATS Platform|ATS Endpoint|Company Type|Discovery Source|Discovery Confidence|Company Added Date|Last Scanned|Next Scan|Active Jobs|Consecutive Failures|Monitoring Status|Last Error|Last Closure Verification|Geography|Classification Confidence|Monitoring Tier|Discovery Evidence|Classification Review|Detail Cursor|Last Resolution Attempt|India Engineering Locations|Employer Verification|India Remote Evidence",
     CONFIG: "Key|JSON Value",
     LOGS: "Execution ID|Started|Finished|Duration Seconds|Companies Discovered|Companies Scanned|Jobs Fetched|Eligible Jobs|New Jobs|Duplicates|Errors|Notification Status|Coverage Metrics",
     QUEUE: "Batch ID|Job IDs|Created|Status|Attempts|Last Attempt|Telegram Message ID|Message",

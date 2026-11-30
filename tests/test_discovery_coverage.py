@@ -26,6 +26,7 @@ class DiscoveryCoverageTests(unittest.IsolatedAsyncioTestCase):
         store.rows[COMPANIES].append((1, company_row(COMPANY)))
         resolved = replace(COMPANY, ats_platform="ashby", monitoring_status="active")
         with patch("jobradar.pipeline.resolve", return_value=(resolved, [])) as resolver, \
+                patch("jobradar.pipeline.india_bootstrap", return_value=[]), \
                 patch("jobradar.pipeline.remote_feed", return_value=[]), patch("jobradar.pipeline.directory") as directory:
             summary = await execute(store, SETTINGS, "run", "sheet", http=MockHTTP({}), now=NOW)
         directory.assert_not_called()

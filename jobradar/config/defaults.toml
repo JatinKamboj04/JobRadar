@@ -58,6 +58,8 @@ execution_deadline_seconds = 420
 response_mib = 8
 ats_response_mib = 16
 greenhouse_detail_budget = 24
+bootstrap_company_budget = 32
+resolution_request_reserve = 60
 
 [notifications]
 enabled = true

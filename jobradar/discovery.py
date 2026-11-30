@@ -101,7 +101,12 @@ def archive_profiles(body, pattern, fields):
         raise SourceError("Unable to read the employer directory archive.") from None
 
 
+class CareerEvidenceUnavailable(SourceError):
+    resolution_stage = "career_link_discovery"
+
+
 class UnsupportedPlatform(SourceError):
+    resolution_stage = "unsupported_provider"
     def __init__(self, platform):
         self.platform = platform
         super().__init__("Observed ATS has no validated public adapter.")
@@ -138,7 +143,11 @@ async def resolve(company, http, now):
 
     last_error = None
     if website and not candidates:
-        response = await http.get(website)
+        try:
+            response = await http.get(website)
+        except SourceError as error:
+            error.resolution_stage = "employer_homepage"
+            raise
         if not first_party(response.url):
             raise SourceError("Employer homepage redirected outside its known domain.")
         homepage = Document(response.body.decode("utf-8", "replace"))
@@ -162,6 +171,7 @@ async def resolve(company, http, now):
             except BudgetExceeded:
                 raise
             except SourceError as error:
+                error.resolution_stage = "career_page"
                 last_error = error
                 continue
             candidate = response.url
@@ -205,7 +215,7 @@ async def resolve(company, http, now):
     if unsupported:
         error = UnsupportedPlatform(unsupported)
     else:
-        error = last_error or SourceError("No supported career endpoint was validated.")
+        error = last_error or CareerEvidenceUnavailable("No supported career endpoint was validated from observed links.")
     if not hasattr(error, "resolution_candidate"):
         error.resolution_candidate = replace(
             company, company_type=category, classification_confidence=company.classification_confidence

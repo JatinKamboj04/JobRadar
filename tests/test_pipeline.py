@@ -507,7 +507,7 @@ class PersistenceTests(unittest.TestCase):
                              "absolute_url": "https://job-boards.greenhouse.io/test/jobs/17",
                              "location": {"name": "Pune"}}], "meta": {"total": 1}}
         sender = Mock(return_value="16")
-        with patch("jobradar.pipeline.SEEDS", ()), patch("jobradar.pipeline.directory", return_value=[candidate]), \
+        with patch("jobradar.pipeline.SEEDS", ()), patch("jobradar.pipeline.india_bootstrap", return_value=[]), patch("jobradar.pipeline.directory", return_value=[candidate]), \
                 patch("jobradar.pipeline.city_employers", return_value=([], 0)), \
                 patch("jobradar.pipeline.elevation_employers", return_value=([], 0)), \
                 patch("jobradar.pipeline.appsutra_employers", return_value=([], 0)), \

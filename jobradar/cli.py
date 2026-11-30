@@ -22,6 +22,7 @@ from jobradar.telegram import TelegramError, send
 
 COMMANDS = {
     "init": "Initialize the Google Sheets schema.",
+    "bootstrap": "Import India employer evidence and resolve one resumable backlog batch.",
     "discover": "Discover companies independently of job monitoring.",
     "scan": "Scan companies for vacancies.",
     "run": "Run scheduled discovery, scans, and notifications.",
@@ -40,7 +41,7 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("doctor", help="Validate local settings and credential presence.")
     for name, help_text in COMMANDS.items():
         command = commands.add_parser(name, help=help_text)
-        if name == "run":
+        if name in {"run", "bootstrap"}:
             command.add_argument("--dry-run", action="store_true", help="Disable Sheets writes and Telegram sends.")
     args = parser.parse_args(argv)
 
@@ -137,12 +138,12 @@ def operate(args, credentials, sender, dry_run):
     if args.command == "watch":
         return asyncio.run(watch(store, args.config, credentials, sender))
     settings = stored_settings(store, args.config)
-    if settings.notifications.enabled and not dry_run:
+    if settings.notifications.enabled and not dry_run and args.command != "bootstrap":
         issues = credentials.issues(notifications_enabled=True, sheets_enabled=False)
         if issues:
             raise ConfigurationError(" ".join(issues))
     summary = asyncio.run(execute(store, settings, args.command, credentials.sheet_id,
-                                  sender=sender, dry_run=dry_run))
+                                  sender=None if args.command == "bootstrap" else sender, dry_run=dry_run))
     print(json.dumps(summary, ensure_ascii=False))
     return 1 if summary["Notification Status"].split(", ")[-1] != "0 failed" else 0
 

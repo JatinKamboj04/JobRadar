@@ -62,6 +62,8 @@ class Polling:
     response_mib: int
     ats_response_mib: int
     greenhouse_detail_budget: int
+    bootstrap_company_budget: int
+    resolution_request_reserve: int
 
 
 @dataclass(frozen=True, slots=True)

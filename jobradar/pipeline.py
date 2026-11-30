@@ -12,16 +12,21 @@ from uuid import uuid4
 
 from jobradar.adapters import board, greenhouse_detail, identifier, optional_url
 from jobradar.config import ConfigurationError, load_settings
-from jobradar.discovery import SEEDS, UnsupportedPlatform, adapter_for, company_candidate, directory, domain, employer_name, remote_feed, resolve
+from jobradar.bootstrap import india_bootstrap
+from jobradar.discovery import DIRECTORY_SOURCE, SEEDS, UnsupportedPlatform, adapter_for, company_candidate, directory, domain, employer_name, remote_feed, resolve
 from jobradar.freshness import Freshness, display_publication, freshness, parse_publication
 from jobradar.http import BudgetExceeded, HTTP, RobotsRejected, RobotsUnavailable, SourceError
 from jobradar.india import CITIES, INDIA_TECH, appsutra_employers, city_employers, elevation_employers
-from jobradar.matching import enrich, exclusions, score
+from jobradar.matching import ROLE, enrich, exclusions, score
 from jobradar.models import Company, format_timestamp
 from jobradar.sheets import COMPANIES, CONFIG, JOBS, LOGS, QUEUE, STATE
 from jobradar.telegram import drain, message_for
 
 LOG = logging.getLogger("jobradar")
+INDIA_ENGINEERING_PATTERNS = {
+    "Pune": re.compile(r"\b(?:pune|hinjawadi|hinjewadi|pimpri[- ]chinchwad)\b", re.I),
+    "Bengaluru": re.compile(r"\b(?:bengaluru|bangalore)\b", re.I),
+}
 OFFICIAL_PLATFORMS = {"greenhouse", "lever", "ashby", "smartrecruiters", "recruitee", "workable", "teamtailor", "jsonld"}
 
 
@@ -78,6 +83,9 @@ def unpack_company(row):
         discovery_evidence=row.get("Discovery Evidence"),
         detail_cursor=str(row.get("Detail Cursor") or ""),
         last_resolution_at=timestamp(row.get("Last Resolution Attempt")),
+        india_engineering_locations=tuple(filter(None, str(row.get("India Engineering Locations") or "").split(", "))),
+        verification_status=row.get("Employer Verification") or "lead",
+        india_remote_evidence=row.get("India Remote Evidence") is True,
         geography=row.get("Geography") or "Unknown",
         classification_confidence=row.get("Classification Confidence") or None,
         monitoring_tier=row.get("Monitoring Tier") or "auto",
@@ -99,6 +107,9 @@ def company_row(company):
         "Monitoring Tier": company.monitoring_tier, "Discovery Evidence": company.discovery_evidence,
         "Detail Cursor": company.detail_cursor,
         "Last Resolution Attempt": format_timestamp(company.last_resolution_at),
+        "India Engineering Locations": ", ".join(company.india_engineering_locations),
+        "Employer Verification": company.verification_status,
+        "India Remote Evidence": company.india_remote_evidence,
         "Classification Review": "Review" if not company.company_type or company.company_type == "unknown"
         or (company.classification_confidence or 0) < .7 else "",
     }
@@ -127,6 +138,20 @@ class Registry:
                 candidate_id = previous.company_id
         if candidate_id:
             previous = self.companies[candidate_id]
+            if candidate.india_engineering_locations and not previous.india_engineering_locations:
+                unresolved = previous.monitoring_status == "unresolved"
+                previous = replace(previous, india_engineering_locations=candidate.india_engineering_locations,
+                                   verification_status=candidate.verification_status,
+                                   geography=candidate.geography, discovery_evidence=candidate.discovery_evidence,
+                                   discovery_source=candidate.discovery_source,
+                                   discovery_confidence=candidate.discovery_confidence,
+                                   company_type=candidate.company_type if previous.company_type in {None, "unknown"} else previous.company_type,
+                                   classification_confidence=candidate.classification_confidence if previous.company_type
+                                   in {None, "unknown"} else previous.classification_confidence,
+                                   career_page=candidate.career_page if unresolved else previous.career_page,
+                                   next_scan_at=None if unresolved else previous.next_scan_at)
+                self.save(previous)
+                return previous
             if previous.monitoring_status == "unresolved" and (
                 not previous.official_website and host or not previous.career_page and candidate.career_page
             ):
@@ -424,7 +449,12 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
     stage_errors = Counter()
     source_metrics = {}
     resolution_metrics = Counter()
+    resolution_by_source = {}
+    resolution_failures = []
+    jobs_by_ats, jobs_by_employer, publication_availability = Counter(), Counter(), Counter()
+    age_examples = []
     matches_before_freshness = 0
+    matches_after_freshness = 0
     rejection_examples = {}
     deferred = 0
     policy_blocked = 0
@@ -476,11 +506,18 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
         count = company.consecutive_failures + 1
         blocked = isinstance(error, RobotsRejected)
         policy_blocked += blocked
-        next_delay = 1440 if isinstance(error, (RobotsRejected, RobotsUnavailable)) else min(1440, minutes * 2 ** min(count, 8))
+        next_delay = 1440 if isinstance(error, (RobotsRejected, RobotsUnavailable, UnsupportedPlatform)) else min(1440, minutes * 2 ** min(count, 8))
         label = f"Policy blocked · {error}" if blocked else str(error)
         registry.save(replace(company, ats_platform=platform, consecutive_failures=count, last_error=label,
                               next_scan_at=now + timedelta(minutes=next_delay)))
-        LOG.warning("company_scan_failed company_id=%s reason=%s", company.company_id, error)
+        if stage == "resolution":
+            resolution_failures.append({"company_id": company.company_id,
+                                        "company": sanitized_label(company.name),
+                                        "source": sanitized_label(company.discovery_source),
+                                        "reason": str(error), "type": type(error).__name__,
+                                        "stage": getattr(error, "resolution_stage", "adapter_validation"),
+                                        "career_host": domain(company.career_page) or None})
+        LOG.warning("company_scan_failed stage=%s company_id=%s reason=%s", stage, company.company_id, error)
 
     def interval(company, jobs):
         tier = company.monitoring_tier
@@ -493,8 +530,10 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
         return polling.regular_company_minutes
 
     async def record(jobs, company):
-        nonlocal fetched, eligible, duplicates, detail_budget, deferred, errors, matches_before_freshness
+        nonlocal fetched, eligible, duplicates, detail_budget, deferred, errors, matches_before_freshness, matches_after_freshness
         fetched += len(jobs)
+        jobs_by_employer[sanitized_label(company.name)] += len(jobs)
+        jobs_by_ats.update(job.ats_platform or "unknown" for job in jobs)
         complete = True
         cursor = company.detail_cursor
         board_budget = min(8, detail_budget)
@@ -513,6 +552,7 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
                 ):
                     if board_budget <= 0:
                         deferred += 1
+                        publication_availability["detail_deferred"] += 1
                         complete = False
                         continue
                     detail_budget -= 1
@@ -522,21 +562,54 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
                         job = await greenhouse_detail(job, company, http, now)
                     except BudgetExceeded:
                         deferred += 1
+                        publication_availability["detail_deferred"] += 1
                         complete = False
                         continue
                     except SourceError as error:
                         errors += 1
+                        publication_availability["detail_failed"] += 1
                         stage_errors[f"greenhouse_detail:{type(error).__name__}"] += 1
                         complete = False
                         LOG.warning("job_detail_failed company_id=%s reason=%s", company.company_id, error)
                         continue
             job = enrich(job)
+            precision = "timestamp" if job.published_at else "date" if job.posted_date else "unknown"
+            publication_availability[precision] += 1
             reasons = exclusions(job, company, settings.profile)
+            if (job.ats_platform in OFFICIAL_PLATFORMS and job.work_mode.value != "remote" and ROLE.search(job.title)
+                    and "Role outside target engineering scope" not in reasons and "Internship" not in reasons):
+                current = registry.companies[company.company_id]
+                locations = tuple(city for city, pattern in INDIA_ENGINEERING_PATTERNS.items()
+                                  if pattern.search(job.location or "") and city not in current.india_engineering_locations)
+                if locations:
+                    verified_locations = (*current.india_engineering_locations, *locations)
+                    registry.save(replace(current, india_engineering_locations=verified_locations,
+                                          geography=", ".join((*verified_locations, "India")),
+                                          verification_status="official engineering evidence",
+                                          discovery_evidence=current.discovery_evidence if current.india_engineering_locations
+                                          else job.official_apply_url or job.source_url))
+            if (job.ats_platform in OFFICIAL_PLATFORMS and job.work_mode.value == "remote"
+                    and job.remote_eligibility.value in {"india", "apac_india"}
+                    and not registry.companies[company.company_id].india_remote_evidence):
+                registry.save(replace(registry.companies[company.company_id], india_remote_evidence=True))
             matches_before_freshness += not reasons
+            age = freshness(job, now, settings.freshness).value
+            matches_after_freshness += not reasons and (
+                age in {"Fresh", "Recent"}
+                or age == "Unknown" and settings.freshness.include_unknown_posted_date
+            )
             previous_age_exclusions = opportunities.age_exclusions
             key, accepted, duplicate = opportunities.observe(job, company, settings, now)
             if not reasons and opportunities.age_exclusions > previous_age_exclusions:
+                age_reason = "Original publication is outside configured lookback" if precision != "unknown" \
+                    and age == "Outside lookback" else \
+                    "Publication date is unknown and the profile excludes unknown dates"
                 reasons = ["Excluded by age"]
+                if len(age_examples) < 8:
+                    age_examples.append({"company": sanitized_label(company.name), "title": sanitized_label(job.title),
+                                         "location": sanitized_label(job.location), "publication_date": display_publication(job),
+                                         "publication_source": job.publication_source, "date_precision": precision,
+                                         "reason": age_reason})
             if dry_run:
                 for reason in reasons:
                     samples = rejection_examples.setdefault(reason, [])
@@ -548,7 +621,7 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
                                         "remote_eligibility": job.remote_eligibility.value,
                                         "experience_min": job.minimum_experience,
                                         "experience_max": job.maximum_experience,
-                                        "freshness": freshness(job, now, settings.freshness).value,
+                                        "freshness": age,
                                         "reasons": reasons})
             eligible += accepted
             duplicates += duplicate
@@ -556,28 +629,25 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
                 seen.add(key)
         return complete, cursor
 
+    if command in {"run", "discover", "bootstrap"}:
+        before = len(registry.companies)
+        seeded = list(india_bootstrap(now))
+        for company in seeded:
+            registry.register(company)
+        source_metrics["india_bootstrap"] = {"leads": len(seeded), "new_companies": len(registry.companies) - before}
+
     if discovery_due:
         for name, website, career, category in SEEDS:
             registry.register(company_candidate(name, website, "Bootstrap", now, career, category, .9))
-        try:
-            leads = await directory(http, now)
-            before = len(registry.companies)
-            for company in leads:
-                registry.register(company)
-            source_metrics["remote_in_tech"] = {"leads": len(leads),
-                                               "new_companies": len(registry.companies) - before}
-        except BudgetExceeded:
-            deferred += 1
-        except SourceError as error:
-            errors += 1
-            stage_errors[f"remote_in_tech:{type(error).__name__}"] += 1
-            source_metrics["remote_in_tech"] = {"error": type(error).__name__}
-            LOG.warning("directory_failed reason=%s", error)
         sources = [(f"wikidata_{city_id}", city_employers, (city,)) for city, city_id in CITIES.items()]
         # A single portfolio batch remains useful even when Wikidata is unavailable.
         sources[:0] = [("elevation", elevation_employers, ()), ("appsutra", appsutra_employers, ())]
         sources.append(("wikidata_india_technology", city_employers, (INDIA_TECH,)))
+        wikidata_blocked = not due(markers.get("system.wikidata_policy_due"), now)
         for name, source, arguments in sources:
+            if name.startswith("wikidata_") and wikidata_blocked:
+                source_metrics[name] = {"outcome": "policy_cooldown"}
+                continue
             cursor = f"system.{name}_offset"
             details = {}
             options = {"metrics": details} if name == "elevation" else {}
@@ -590,6 +660,10 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
                 errors += 1
                 stage_errors[f"{name}:{type(error).__name__}"] += 1
                 source_metrics[name] = details | {"error": type(error).__name__}
+                if name.startswith("wikidata_") and isinstance(error, RobotsRejected):
+                    wikidata_blocked = True
+                    updates.extend(_marker(store, "system.wikidata_policy_due",
+                                           format_timestamp(now + timedelta(days=1))))
                 LOG.warning("india_directory_failed source=%s type=%s reason=%s", name, type(error).__name__,
                             str(error) if isinstance(error, SourceError) else "Unexpected directory response.")
                 continue
@@ -599,13 +673,48 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
             source_metrics[name] = details | {"leads": len(leads), "next_offset": offset,
                                              "new_companies": len(registry.companies) - before}
             updates.extend(_marker(store, cursor, offset))
+        waiting_global = sum(
+            company.discovery_source == DIRECTORY_SOURCE and company.monitoring_status == "unresolved"
+            and bool(company.official_website or company.career_page)
+            and company.last_resolution_at is None and not company.consecutive_failures
+            for company in registry.companies.values()
+        )
+        if waiting_global >= 100:
+            source_metrics["remote_in_tech"] = {"outcome": "backpressure", "unresolved": waiting_global}
+        else:
+            try:
+                leads = sorted(await directory(http, now), key=lambda lead: lead.company_id)
+                cursor = "system.remote_in_tech_offset"
+                offset = int(markers.get(cursor) or 0)
+                if offset >= len(leads):
+                    offset = 0
+                page = leads[offset:offset + 48]
+                next_offset = offset + len(page)
+                before = len(registry.companies)
+                for company in page:
+                    registry.register(company)
+                updates.extend(_marker(store, cursor, next_offset if next_offset < len(leads) else 0))
+                source_metrics["remote_in_tech"] = {"leads": len(page), "directory_size": len(leads),
+                                                   "new_companies": len(registry.companies) - before}
+            except BudgetExceeded:
+                deferred += 1
+            except SourceError as error:
+                errors += 1
+                stage_errors[f"remote_in_tech:{type(error).__name__}"] += 1
+                source_metrics["remote_in_tech"] = {"error": type(error).__name__}
+                LOG.warning("directory_failed reason=%s", error)
         updates.extend(_marker(store, "system.discovery_due",
                                format_timestamp(now + timedelta(minutes=polling.company_minutes))))
 
-    if command in {"discover", "run"}:
+    if command in {"discover", "run", "bootstrap"}:
         due_companies = [company for company in due_list("unresolved", len(registry.companies))
                          if company.official_website or company.career_page]
-        batch = resolution_batch(due_companies, polling.company_budget)
+        limit = polling.bootstrap_company_budget if command == "bootstrap" else polling.company_budget
+        remaining = getattr(http, "remaining", None)
+        if remaining is not None:
+            reserve = polling.resolution_request_reserve if command == "run" else 0
+            limit = min(limit, max(0, remaining - reserve) // 6)
+        batch = resolution_batch(due_companies, limit)
         resolution_metrics.update({"due_at_selection": len(due_companies), "selected": len(batch),
                                    "waiting_for_batch": len(due_companies) - len(batch)})
         remaining_before = getattr(http, "remaining", None)
@@ -613,6 +722,10 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
         if remaining_before is not None:
             resolution_metrics["requests"] = remaining_before - http.remaining
         for company, response, error in resolution_results:
+            cohort = resolution_by_source.setdefault(company.discovery_source, Counter())
+            cohort["selected"] += 1
+            cohort["completed"] += not isinstance(error, BudgetExceeded)
+            cohort["validated"] += error is None
             resolution_metrics["completed_attempts"] += not isinstance(error, BudgetExceeded)
             if error:
                 if isinstance(error, BudgetExceeded):
@@ -629,11 +742,14 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
                 registry.save(replace(resolved, monitoring_status="excluded"))
                 continue
             registry.save(replace(resolved, last_scanned_at=now, active_jobs=len(jobs),
-                                  next_scan_at=now if command == "discover" else now + timedelta(minutes=interval(resolved, jobs)),
+                                  next_scan_at=now if command in {"discover", "bootstrap"} else now + timedelta(minutes=interval(resolved, jobs)),
                                   consecutive_failures=0, last_error=None))
             discovered_batches.append((resolved, jobs))
-            if command == "discover":
+            if command in {"discover", "bootstrap"}:
                 scanned += 1
+                fetched += len(jobs)
+                jobs_by_employer[sanitized_label(resolved.name)] += len(jobs)
+                jobs_by_ats.update(job.ats_platform or "unknown" for job in jobs)
                 provider_success[resolved.ats_platform or "unknown"] += 1
 
     if command in {"scan", "run", "verify-jobs"}:
@@ -650,7 +766,7 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
             partial_scans += not complete
             verify = (complete and check_closure and company.ats_platform not in {"jsonld", "teamtailor"}
                       and (company.last_closure_at is None or company.last_closure_at <= closure_cutoff))
-            registry.save(replace(company, last_scanned_at=now, active_jobs=len(jobs), detail_cursor=cursor,
+            registry.save(replace(registry.companies[company.company_id], last_scanned_at=now, active_jobs=len(jobs), detail_cursor=cursor,
                                   last_closure_at=now if verify else company.last_closure_at,
                                   next_scan_at=now + timedelta(minutes=interval(company, jobs)),
                                   consecutive_failures=0, last_error=None))
@@ -671,7 +787,7 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
             if dry_run and provider == "Remotive":
                 continue
             marker = f"system.{provider.lower()}_due"
-            if not due(markers.get(marker), now):
+            if not due(markers.get(marker), now) or not due(markers.get(f"system.{provider.lower()}_policy_due"), now):
                 continue
             # Record the attempt before calling rate-limited feeds, including across crashes.
             if not dry_run:
@@ -684,6 +800,9 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
             except (SourceError, TypeError, ValueError, AttributeError) as error:
                 errors += 1
                 stage_errors[f"{provider}:{type(error).__name__}"] += 1
+                if isinstance(error, RobotsRejected):
+                    updates.extend(_marker(store, f"system.{provider.lower()}_policy_due",
+                                           format_timestamp(now + timedelta(days=1))))
                 LOG.warning("remote_feed_failed provider=%s type=%s", provider, type(error).__name__)
                 continue
             if provider == "Remotive":
@@ -707,8 +826,18 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
             errors += new_failed
             stage_errors["notification"] += new_failed
     coverage = coverage_report(registry, now)
+    new_companies = [company for key, company in registry.companies.items() if key not in registry.original]
+    coverage["relevant_employers_discovered"] = sum(employer_rank(company) < 6 for company in new_companies)
     coverage.update({
         "resolution": dict(resolution_metrics), "discovery_sources": source_metrics,
+        "resolution_by_source": {source: dict(counts) | {
+            "success_rate": round(counts["validated"] / counts["completed"], 3) if counts["completed"] else None,
+        } for source, counts in resolution_by_source.items()},
+        "resolution_failures": resolution_failures,
+        "jobs_fetched_by_ats": dict(jobs_by_ats), "jobs_fetched_by_employer": dict(jobs_by_employer),
+        "publication_availability": dict(publication_availability), "freshness_rejections": age_examples,
+        "matching_after_freshness": matches_after_freshness,
+        "complete_scans": sum(provider_success.values()) - partial_scans,
         "errors_by_stage": {key: value for key, value in stage_errors.items() if value},
         "matching_before_freshness": matches_before_freshness,
         "successful_scans": sum(provider_success.values()), "deferred": deferred,
@@ -741,6 +870,8 @@ def coverage_report(registry, now):
     active = [company for company in companies if company.monitoring_status == "active"]
     return {
         "registered": len(companies), "active": len(active),
+        "verified_indian_engineering_presence": sum(bool(company.india_engineering_locations) for company in companies),
+        "resolved_ats_endpoints": sum(company.ats_endpoint is not None for company in active),
         "awaiting_first_resolution": sum(company.monitoring_status == "unresolved"
                                          and company.last_resolution_at is None and not company.consecutive_failures
                                          for company in companies),
@@ -764,14 +895,34 @@ def coverage_report(registry, now):
     }
 
 
+def employer_rank(company):
+    if company.india_engineering_locations:
+        return {"product": 0, "gcc": 1, "startup": 2, "saas": 3, "fintech": 3}.get(company.company_type, 4)
+    if re.search(r"\bindia\b", company.geography, re.I) or company.discovery_source in {
+        "Elevation Capital", "https://github.com/SalesUpLabs/appsutra",
+    }:
+        return {"startup": 2, "saas": 3, "fintech": 3}.get(company.company_type, 4)
+    return 5 if company.india_remote_evidence else 6
+
+
 def resolution_batch(companies, budget):
     oldest = datetime.min.replace(tzinfo=UTC)
-    ordered = sorted(companies, key=lambda company: (company.last_resolution_at or oldest,
-                     -company.discovery_confidence, company.added_at or oldest, company.company_id))
-    fresh = [company for company in ordered if company.last_resolution_at is None and not company.consecutive_failures]
-    retries = [company for company in ordered if company.last_resolution_at is not None or company.consecutive_failures]
-    retry_quota = min(len(retries), budget // 4)
-    return (fresh[:budget - retry_quota] + retries)[:budget]
+
+    def choose(candidates, capacity):
+        ordered = sorted(candidates, key=lambda company: (
+            employer_rank(company), company.last_resolution_at or oldest,
+            -company.discovery_confidence, company.added_at or oldest, company.company_id,
+        ))
+        fresh = [company for company in ordered if company.last_resolution_at is None and not company.consecutive_failures]
+        retries = [company for company in ordered if company.last_resolution_at is not None or company.consecutive_failures]
+        retry_quota = min(len(retries), capacity // 4)
+        return (fresh[:capacity - retry_quota] + retries)[:capacity]
+
+    relevant = [company for company in companies if employer_rank(company) < 6]
+    other = [company for company in companies if employer_rank(company) == 6]
+    reserved = max(1, budget // 4) if budget > 1 and other else 0
+    selected = choose(relevant, max(0, budget - reserved))
+    return selected + choose(other, budget - len(selected))
 
 
 def sanitized_label(value):
