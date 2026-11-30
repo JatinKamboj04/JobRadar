@@ -1,0 +1,60 @@
+name: JobRadar integration
+
+on:
+  workflow_dispatch:
+    inputs:
+      probe_india:
+        description: Probe live India discovery sources
+        type: boolean
+        default: false
+      write_opportunities:
+        description: Append eligible live jobs after validation
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: jobradar-sheets-writer
+  cancel-in-progress: false
+
+jobs:
+  integration:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.12'
+      - run: python -m pip install --no-cache-dir -e '.[test]'
+      - name: Mocked tests
+        run: python -m pytest -m 'not integration'
+      - name: Sheets initialization and Telegram delivery
+        env:
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          JOBRADAR_LIVE_TESTS: '1'
+        run: |
+          python -m jobradar doctor
+          python -m pytest -m integration
+          python -m jobradar run --dry-run
+      - name: Check official job boards
+        run: python -m jobradar probe-sources
+      - name: Check India discovery sources
+        if: inputs.probe_india
+        run: python -m jobradar probe-india
+      - name: Append live opportunities
+        if: inputs.write_opportunities
+        env:
+          GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
+          GOOGLE_SERVICE_ACCOUNT_JSON: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_JSON }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python -m jobradar run

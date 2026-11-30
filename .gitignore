@@ -221,3 +221,13 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# JobRadar credentials and private local state
+.env.*
+!.env.example
+/secrets/
+/credentials/
+/data/
+*.sqlite
+*.sqlite3
+*.sqlite3-*

@@ -1,0 +1,17 @@
+# Cost and quotas
+
+JobRadar requires only Python, standard GitHub-hosted runners for the public repository, a Google Sheet, a Telegram bot and public discovery sources. It uses no hosted database, proxy, paid search, generative API, artificial intelligence subscription or premium workflow runner. No service billing configuration is created by the code.
+
+| Service | Conditions and limits |
+|---|---|
+| GitHub Actions | Standard GitHub-hosted runners are free for public repositories. Private repositories have plan allowances and can incur overages. The workflow uses ordinary Ubuntu runners with no workspace cache or uploaded artifacts. GitHub can defer scheduled runs. [GitHub Actions billing](https://docs.github.com/en/billing/concepts/product-billing/github-actions) |
+| Google Sheets API | The API documents no additional charge for usage or quota exhaustion. Limits include 60 reads and 60 writes per user per project per minute, and 300 of each per project per minute. Batch writes, conservative payloads and bounded retries reduce requests. Long quota resets defer to another execution. [Google Sheets usage limits](https://developers.google.com/workspace/sheets/api/limits) |
+| Telegram Bot API | Ordinary sendMessage calls are used. Paid broadcast is an explicitly opt-in mode and is unused. Queue attempts back off on failure. [Telegram broadcast limits](https://core.telegram.org/bots/faq#broadcasting-to-users) |
+| Wikidata | Public Query Service over CC0 structured data. Wikimedia documents a shared 60-second query deadline, processing limits, and throttling. JobRadar reads one small page per city on discovery cadence, identifies its client and defers failures. [Query Service limits](https://www.mediawiki.org/wiki/Wikidata_Query_Service/User_Manual#Query_limits) · [Data licensing](https://www.wikidata.org/wiki/Wikidata:Licensing) |
+| Elevation Capital | Public portfolio pages and explicit external company website links. There is no paid API in this path. JobRadar retains factual leads and does not copy portfolio biographies. Runtime robots rules and denial responses control access. No publishing cadence or availability guarantee was found. [Portfolio](https://www.elevationcapital.com/portfolio) · [Terms](https://www.elevationcapital.com/privacy-and-terms) |
+| Remote In Tech | Public ISC-licensed GitHub archive of company profiles. Archive and decompressed data have size limits in JobRadar. Public source availability is best-effort. [Remote In Tech](https://github.com/remoteintech/remote-jobs) |
+| Remotive | Free attributed public API with a 24-hour publication delay and advice to make at most four requests daily. The writer reserves a durable six-hour window and previews skip this feed. The feed date does not establish employer publication. [Remotive public API](https://github.com/remotive-com/remote-jobs-api) |
+| Himalayas | Free publicly documented unauthenticated endpoint with a shared allowance and browse cache up to two hours. JobRadar uses company leads only and observes a two-hour minimum interval. [API reference](https://himalayas.app/docs/remote-jobs-api) · [API terms](https://himalayas.app/terms) |
+| ATS and employer sites | Only the public surfaces listed in [adapter coverage](ADAPTERS.md) are fetched. Public availability, robots rules and rate limits remain source-specific. Unknown, restricted or paid-only interfaces are deferred. |
+
+When access or a free quota is unavailable, the application records a failure, defers the source or leaves the employer unresolved. It has no paid fallback.

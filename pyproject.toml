@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "jobradar"
+version = "0.1.0"
+description = "Personal job discovery and career monitoring"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = ["google-auth[requests]>=2.35,<3", "tzdata>=2025.2; platform_system == 'Windows'"]
+
+[project.optional-dependencies]
+test = ["pytest>=8.4,<10"]
+
+[project.scripts]
+jobradar = "jobradar.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["jobradar*"]
+
+[tool.setuptools.package-data]
+"jobradar.config" = ["defaults.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["integration: opt-in tests against real external services"]

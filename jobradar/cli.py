@@ -1,0 +1,209 @@
+"""Command-line interface for JobRadar."""
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import sys
+import tempfile
+from contextlib import contextmanager, nullcontext
+from hashlib import sha256
+from datetime import UTC, datetime
+from pathlib import Path
+from zoneinfo import ZoneInfoNotFoundError
+
+from jobradar.config import ConfigurationError, Credentials, load_settings
+from jobradar.models import format_timestamp
+from jobradar.pipeline import configuration_rows, execute, stored_settings
+from jobradar.sheets import CONFIG, HEADERS, Sheets, SheetsError
+from jobradar.telegram import TelegramError, send
+
+
+COMMANDS = {
+    "init": "Initialize the Google Sheets schema.",
+    "discover": "Discover companies independently of job monitoring.",
+    "scan": "Scan companies for vacancies.",
+    "run": "Run scheduled discovery, scans, and notifications.",
+    "test-telegram": "Send a Telegram test notification.",
+    "verify-jobs": "Verify the status of previously detected jobs.",
+    "probe-sources": "Verify live access to at least one official job board.",
+    "probe-india": "Verify the public India discovery sources.",
+    "watch": "Continuously poll from a local terminal.",
+}
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="jobradar", description=__doc__)
+    parser.add_argument("--config", type=Path, help="Path to a TOML configuration override.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("doctor", help="Validate local settings and credential presence.")
+    for name, help_text in COMMANDS.items():
+        command = commands.add_parser(name, help=help_text)
+        if name == "run":
+            command.add_argument("--dry-run", action="store_true", help="Disable Sheets writes and Telegram sends.")
+    args = parser.parse_args(argv)
+
+    try:
+        settings = load_settings(args.config)
+    except ConfigurationError as error:
+        print(error, file=sys.stderr)
+        return 2
+
+    if args.command == "probe-sources":
+        return asyncio.run(probe(settings))
+    if args.command == "probe-india":
+        return asyncio.run(probe_india(settings))
+    credentials = Credentials.from_environment(os.environ)
+    sheets_enabled = args.command != "test-telegram"
+    needs_telegram = args.command in {"test-telegram", "doctor"} and (
+        args.command == "test-telegram" or settings.notifications.enabled
+    )
+    issues = credentials.issues(notifications_enabled=needs_telegram, sheets_enabled=sheets_enabled)
+    if sheets_enabled:
+        try:
+            from google.auth.transport.requests import AuthorizedSession
+        except ImportError:
+            issues.append("Google authentication dependencies are missing. Install JobRadar with pip.")
+    try:
+        format_timestamp(datetime.now(UTC))
+    except ZoneInfoNotFoundError:
+        issues.append("Asia/Kolkata timezone data is unavailable. Install system timezone data or tzdata.")
+    if issues:
+        for issue in issues:
+            print(issue, file=sys.stderr)
+        return 1
+    if args.command == "doctor":
+        print("Local configuration and credential checks passed.")
+        return 0
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s %(message)s")
+    logging.getLogger("google").setLevel(logging.CRITICAL)
+    logging.getLogger("urllib3").setLevel(logging.CRITICAL)
+    def sender(message):
+        return send(credentials.bot_token, credentials.chat_id, message)
+
+    try:
+        if args.command == "test-telegram":
+            sender(f"JobRadar test notification · {format_timestamp(datetime.now(UTC))} IST")
+            print("Telegram test notification delivered.")
+            return 0
+        dry_run = getattr(args, "dry_run", False)
+        lock = nullcontext() if dry_run else local_writer(credentials.sheet_id)
+        with lock:
+            return operate(args, credentials, sender, dry_run)
+    except (ConfigurationError, SheetsError, TelegramError) as error:
+        print(error, file=sys.stderr)
+        return 1
+    except (ValueError, TypeError, KeyError):
+        print("Invalid durable state or external response. Review the worksheet schema.", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:
+        return 130
+
+
+@contextmanager
+def local_writer(sheet_id):
+    # GitHub Actions supplies its own repository-wide concurrency group.
+    if os.name != "posix":
+        yield
+        return
+    import fcntl
+
+    digest = sha256(sheet_id.encode()).hexdigest()
+    path = Path(tempfile.gettempdir()) / f"jobradar-{os.getuid()}-{digest}.lock"
+    flags = os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW
+    with os.fdopen(os.open(path, flags, 0o600), "r+") as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SheetsError("A JobRadar writer is already running on this machine.") from None
+        yield
+
+
+def operate(args, credentials, sender, dry_run):
+    store = Sheets.connect(credentials)
+    store.load(initialize=args.command == "init")
+    if args.command == "init":
+        present = {row.get("Key") for _, row in store.rows[CONFIG]}
+        defaults = [row for row in configuration_rows() if row["Key"] not in present]
+        if defaults:
+            store.batch([store.append(CONFIG, defaults)])
+        print("Google Sheets schema and configuration initialized.")
+        return 0
+    if not dry_run and any(not set(labels) <= set(store.columns.get(name, []))
+                           for name, labels in HEADERS.items()):
+        raise SheetsError("Run init to create or migrate the JobRadar worksheets.")
+    if args.command == "watch":
+        return asyncio.run(watch(store, args.config, credentials, sender))
+    settings = stored_settings(store, args.config)
+    if settings.notifications.enabled and not dry_run:
+        issues = credentials.issues(notifications_enabled=True, sheets_enabled=False)
+        if issues:
+            raise ConfigurationError(" ".join(issues))
+    summary = asyncio.run(execute(store, settings, args.command, credentials.sheet_id,
+                                  sender=sender, dry_run=dry_run))
+    print(json.dumps(summary, ensure_ascii=False))
+    return 1 if summary["Notification Status"].split(", ")[-1] != "0 failed" else 0
+
+
+async def watch(store, config, credentials, sender):
+    while True:
+        try:
+            store.load()
+            settings = stored_settings(store, config)
+            if settings.notifications.enabled:
+                issues = credentials.issues(notifications_enabled=True, sheets_enabled=False)
+                if issues:
+                    raise ConfigurationError(" ".join(issues))
+            summary = await execute(store, settings, "run", credentials.sheet_id, sender=sender)
+            print(json.dumps(summary, ensure_ascii=False), flush=True)
+            interval = 60 * min(settings.polling.job_minutes, settings.polling.company_minutes,
+                                settings.polling.remote_minutes, settings.polling.closure_minutes)
+        except SheetsError as error:
+            logging.getLogger("jobradar").warning("watch_storage_failure reason=%s", error)
+            interval = 60
+        await asyncio.sleep(interval)
+
+
+async def probe(settings):
+    from jobradar.discovery import SEEDS, company_candidate, resolve
+    from jobradar.http import HTTP, SourceError
+
+    polling = settings.polling
+    http = HTTP(polling.concurrency, polling.request_timeout_seconds, polling.per_domain_interval_seconds)
+    success = False
+    now = datetime.now(UTC)
+    for name, website, career, category in SEEDS:
+        company = company_candidate(name, website, "Bootstrap", now, career, category)
+        try:
+            validated, jobs = await resolve(company, http, now)
+        except (SourceError, ValueError, TypeError, AttributeError, KeyError):
+            print(f"{name}: public board check failed.", file=sys.stderr)
+            continue
+        print(f"{name}: {len(jobs)} official listings via {validated.ats_platform}.")
+        success |= bool(jobs)
+    return 0 if success else 1
+
+
+async def probe_india(settings):
+    from jobradar.http import HTTP, SourceError
+    from jobradar.india import CITIES, city_employers, elevation_employers
+
+    polling = settings.polling
+    http = HTTP(polling.concurrency, polling.request_timeout_seconds, polling.per_domain_interval_seconds,
+                budget=polling.request_budget, deadline=polling.execution_deadline_seconds)
+    now = datetime.now(UTC)
+    operations = [(city, city_employers, (city,)) for city in CITIES]
+    operations.append(("Elevation Capital", elevation_employers, ()))
+    success = True
+    for label, operation, arguments in operations:
+        try:
+            companies, _ = await operation(http, now, *arguments)
+        except (SourceError, ValueError, TypeError, AttributeError):
+            print(f"{label}: public discovery check failed.", file=sys.stderr)
+            success = False
+            continue
+        print(f"{label}: {len(companies)} public employer leads.")
+        success &= bool(companies)
+    return 0 if success else 1

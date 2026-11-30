@@ -1,0 +1,628 @@
+"""Sheets-backed discovery, scan orchestration, and job lifecycle."""
+
+import asyncio
+import json
+import logging
+import re
+from collections import Counter
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from urllib.parse import parse_qs, urlsplit
+from uuid import uuid4
+
+from jobradar.adapters import board, identifier, optional_url
+from jobradar.config import ConfigurationError, load_settings
+from jobradar.discovery import SEEDS, UnsupportedPlatform, adapter_for, company_candidate, directory, domain, employer_name, remote_feed, resolve
+from jobradar.freshness import Freshness, display_publication, freshness, parse_publication
+from jobradar.http import BudgetExceeded, HTTP, SourceError
+from jobradar.india import CITIES, city_employers, elevation_employers
+from jobradar.matching import enrich, exclusions, score
+from jobradar.models import Company, format_timestamp
+from jobradar.sheets import COMPANIES, CONFIG, JOBS, LOGS, QUEUE, STATE
+from jobradar.telegram import drain, message_for
+
+LOG = logging.getLogger("jobradar")
+OFFICIAL_PLATFORMS = {"greenhouse", "lever", "ashby", "smartrecruiters", "recruitee", "workable", "teamtailor", "jsonld"}
+
+
+def timestamp(value):
+    if isinstance(value, str) and value and value != "Unknown":
+        try:
+            result = datetime.fromisoformat(value)
+            return result.astimezone(UTC) if result.utcoffset() is not None else None
+        except ValueError:
+            return None
+    return None
+
+
+def due(value, now):
+    parsed = timestamp(value)
+    return parsed is None or parsed <= now
+
+
+def configuration_rows():
+    from importlib.resources import files
+    import tomllib
+
+    sections = tomllib.loads(files("jobradar.config").joinpath("defaults.toml").read_text())
+    return [
+        {"Key": f"{section}.{key}", "JSON Value": json.dumps(value)}
+        for section, items in sections.items() for key, value in items.items()
+    ]
+
+
+def stored_settings(store, path):
+    overrides = {}
+    for _, row in store.rows[CONFIG]:
+        key = row.get("Key", "")
+        if not isinstance(key, str) or key.startswith("system.") or "." not in key:
+            continue
+        section, field = key.split(".", 1)
+        try:
+            overrides.setdefault(section, {})[field] = json.loads(str(row["JSON Value"]))
+        except (KeyError, ValueError):
+            raise ConfigurationError("A Configuration sheet value is missing or invalid JSON.") from None
+    return load_settings(path, overrides)
+
+
+def unpack_company(row):
+    return Company(
+        company_id=row["Company ID"], name=row["Company Name"], official_website=row.get("Official Website") or "",
+        discovery_source=row.get("Discovery Source") or "Registry", discovery_confidence=float(row.get("Discovery Confidence") or 0),
+        last_closure_at=timestamp(row.get("Last Closure Verification")),
+        career_page=row.get("Career Page") or None, ats_platform=row.get("ATS Platform") or None,
+        ats_endpoint=row.get("ATS Endpoint") or None, company_type=row.get("Company Type") or None,
+        added_at=timestamp(row.get("Company Added Date")), last_scanned_at=timestamp(row.get("Last Scanned")),
+        next_scan_at=timestamp(row.get("Next Scan")), active_jobs=int(row["Active Jobs"]) if row.get("Active Jobs") not in (None, "") else None,
+        consecutive_failures=int(row.get("Consecutive Failures") or 0),
+        discovery_evidence=row.get("Discovery Evidence"),
+        geography=row.get("Geography") or "Unknown",
+        classification_confidence=row.get("Classification Confidence") or None,
+        monitoring_tier=row.get("Monitoring Tier") or "auto",
+        monitoring_status=row.get("Monitoring Status") or "unresolved", last_error=row.get("Last Error") or None,
+    )
+
+
+def company_row(company):
+    return {
+        "Company ID": company.company_id, "Company Name": company.name, "Official Website": company.official_website,
+        "Career Page": company.career_page, "ATS Platform": company.ats_platform, "ATS Endpoint": company.ats_endpoint,
+        "Company Type": company.company_type, "Discovery Source": company.discovery_source,
+        "Discovery Confidence": company.discovery_confidence, "Company Added Date": format_timestamp(company.added_at),
+        "Last Scanned": format_timestamp(company.last_scanned_at),
+        "Last Closure Verification": format_timestamp(company.last_closure_at), "Next Scan": format_timestamp(company.next_scan_at),
+        "Active Jobs": company.active_jobs, "Consecutive Failures": company.consecutive_failures,
+        "Monitoring Status": company.monitoring_status, "Last Error": company.last_error,
+        "Geography": company.geography, "Classification Confidence": company.classification_confidence,
+        "Monitoring Tier": company.monitoring_tier, "Discovery Evidence": company.discovery_evidence,
+        "Classification Review": "Review" if not company.company_type or company.company_type == "unknown"
+        or (company.classification_confidence or 0) < .7 else "",
+    }
+
+
+class Registry:
+    def __init__(self, entries):
+        self.original = {row["Company ID"]: index for index, row in entries if row.get("Company ID")}
+        self.companies = {row["Company ID"]: unpack_company(row) for _, row in entries if row.get("Company ID")}
+        self.domains = {domain(company.official_website): company.company_id for company in self.companies.values() if company.official_website}
+        self.names = {}
+        for company in self.companies.values():
+            self.names.setdefault(employer_name(company.name), set()).add(company.company_id)
+        self.changed = {}
+
+    def register(self, candidate):
+        host = domain(candidate.official_website)
+        name = employer_name(candidate.name)
+        candidate_id = self.domains.get(host) or (
+            candidate.company_id if candidate.company_id in self.companies else None
+        )
+        matches = self.names.get(name, set())
+        if not candidate_id and len(matches) == 1:
+            previous = self.companies[next(iter(matches))]
+            if not host or not previous.official_website:
+                candidate_id = previous.company_id
+        if candidate_id:
+            previous = self.companies[candidate_id]
+            if previous.monitoring_status == "unresolved" and (
+                not previous.official_website and host or not previous.career_page and candidate.career_page
+            ):
+                previous = replace(previous, official_website=previous.official_website or candidate.official_website,
+                                   career_page=previous.career_page or candidate.career_page,
+                                   company_type=candidate.company_type or previous.company_type,
+                                   discovery_source=candidate.discovery_source,
+                                   discovery_confidence=max(previous.discovery_confidence, candidate.discovery_confidence),
+                                   next_scan_at=None)
+                self.save(previous)
+            if previous.geography == "Unknown" and candidate.geography != "Unknown":
+                previous = replace(previous, geography=candidate.geography,
+                                   discovery_evidence=candidate.discovery_evidence or previous.discovery_evidence)
+                self.save(previous)
+            return previous
+        self.save(candidate)
+        return candidate
+
+    def save(self, company):
+        self.companies[company.company_id] = company
+        self.changed[company.company_id] = company
+        if host := domain(company.official_website):
+            self.domains[host] = company.company_id
+        self.names.setdefault(employer_name(company.name), set()).add(company.company_id)
+
+    def writes(self, store):
+        new = []
+        changes = []
+        for key, company in self.changed.items():
+            row = company_row(company)
+            if key in self.original:
+                changes.extend(store.update(COMPANIES, self.original[key], row))
+            else:
+                new.append(row)
+        if new:
+            changes.append(store.append(COMPANIES, new))
+        return changes
+
+
+def safe_source(url):
+    return optional_url(url) or ""
+
+
+def identity_keys(job):
+    result = {"id:" + job.job_id}
+    for raw in (job.official_apply_url, job.source_url):
+        link = safe_source(raw)
+        if not link or link == "https://himalayas.app/jobs":
+            continue
+        parts = urlsplit(link)
+        if not parts.path.strip("/"):
+            continue
+        provider = board(link)
+        if provider:
+            platform, endpoint = provider
+            segments = parts.path.strip("/").split("/")
+            # ATS board paths and job paths share a prefix. Only key actual detail URLs.
+            if platform == "greenhouse":
+                job_ids = parse_qs(parts.query).get("gh_jid", [])
+                if len(segments) >= 3 and segments[1] == "jobs":
+                    job_ids.append(segments[2])
+            elif platform in {"lever", "ashby"}:
+                job_ids = segments[1:2]
+            else:
+                job_ids = []
+            result.update(f"board:{endpoint}:{value}" for value in job_ids)
+            if len(segments) == 1 and not job_ids:
+                continue
+        # An official source URL may be the board fallback.
+        if raw == job.official_apply_url or job.ats_platform in {"Remotive", "Himalayas", "jsonld"}:
+            result.add("url:" + link)
+    return result
+
+
+def job_row(job, match, now, age=Freshness.UNKNOWN):
+    lower, upper = job.minimum_experience, job.maximum_experience
+    experience = "Unknown"
+    if lower is not None and upper is not None:
+        experience = f"{lower:g}–{upper:g} years"
+    elif lower is not None:
+        experience = f"{lower:g}+ years"
+    elif upper is not None:
+        experience = f"Up to {upper:g} years"
+    return {
+        "Job ID": job.job_id, "Company": job.company_name, "Job Title": job.title,
+        "Location": job.location or "Unknown", "Work Mode": job.work_mode.value,
+        "Remote Eligibility": job.remote_eligibility.value, "Experience Required": experience,
+        "Job Posted Date": display_publication(job) if not job.published_at or job.published_at <= now else "Unknown", "Freshness": age.value,
+        "Job First Detected": format_timestamp(job.first_detected_at), "Job Added Date": format_timestamp(now),
+        "Company Added Date": format_timestamp(job.company_added_at), "Match Score": match.score,
+        "Priority": match.priority, "Matching Skills": ", ".join(match.matched), "Missing Skills": ", ".join(match.missing),
+        "Match Explanation": match.explanation, "Official Apply Link": job.official_apply_url,
+        "Source URL": job.source_url, "ATS Platform": job.ats_platform, "Job Status": job.status.value,
+        "Last Verified": format_timestamp(job.last_verified_at), "Application Status": "Not Applied",
+    }
+
+
+class Opportunities:
+    def __init__(self, store):
+        self.store = store
+        self.rows = {row["Job ID"]: (index, row) for index, row in store.rows[JOBS] if row.get("Job ID")}
+        self.state = {row["Job ID"]: (index, row) for index, row in store.rows[STATE] if row.get("Job ID")}
+        self.index = {}
+        for job_id, (_, row) in self.rows.items():
+            _, state = self.state.get(job_id, (None, {}))
+            keys = set(json.loads(state.get("Identity Keys") or "[]")) | {"id:" + job_id}
+            if link := safe_source(row.get("Official Apply Link")):
+                keys.add("url:" + link)
+            for key in keys:
+                self.index.setdefault(key, set()).add(job_id)
+        self.age_exclusions = 0
+        self.unknown_dates = 0
+        self.exclusion_counts = {}
+        self.detection_ages = []
+        self.new, self.new_states, self.updated, self.updated_states = {}, {}, {}, {}
+
+    def can_merge_by_url(self, job, key):
+        if job.ats_platform not in OFFICIAL_PLATFORMS:
+            return True
+        prior = self.updated.get(key) or self.new.get(key) or self.rows.get(key, (None, {}))[1]
+        # The same link can point at a generic application form or be reused
+        # after a requisition is replaced. Same-ATS native identities prevail.
+        return prior.get("ATS Platform") != job.ats_platform
+
+    def observe(self, job, company, settings, now):
+        keys = identity_keys(job)
+        direct = self.index.get("id:" + job.job_id, set())
+        strong = set().union(*(self.index.get(key, set()) for key in keys if key.startswith("board:")))
+        candidates = set().union(*(self.index.get(key, set()) for key in keys))
+        matches = direct or strong or {
+            key for key in candidates if self.can_merge_by_url(job, key)
+        }
+        if len(matches) > 1:
+            LOG.warning("ambiguous_job_identity job_id=%s", job.job_id)
+            return None, False, False
+        key = next(iter(matches), job.job_id)
+        prior = self.updated.get(key) or self.new.get(key) or self.rows.get(key, (None, {}))[1]
+        age = freshness(job, now, settings.freshness)
+        if age == Freshness.UNKNOWN:
+            self.unknown_dates += 1
+        if reasons := exclusions(job, company, settings.profile):
+            for reason in reasons:
+                self.exclusion_counts[reason] = self.exclusion_counts.get(reason, 0) + 1
+            LOG.info("job_excluded job_id=%s reasons=%s", job.job_id, ", ".join(reasons))
+            return key if prior else None, False, False
+        if not prior and (age == Freshness.OLD or age == Freshness.UNKNOWN
+                          and not settings.freshness.include_unknown_posted_date):
+            self.age_exclusions += 1
+            return None, False, False
+        current_state = self.updated_states.get(key) or self.new_states.get(key) or self.state.get(key, (None, {}))[1]
+        merged_keys = keys | set(json.loads(current_state.get("Identity Keys") or "[]"))
+        for identity in merged_keys:
+            self.index.setdefault(identity, set()).add(key)
+
+        official = job.ats_platform in OFFICIAL_PLATFORMS
+        if prior.get("ATS Platform") in OFFICIAL_PLATFORMS and not official:
+            values = prior.copy()
+            state = current_state | {"Job ID": key, "Identity Keys": json.dumps(sorted(merged_keys))}
+        else:
+            values = job_row(job, score(job, company, settings), now, age)
+            values["Job ID"] = key
+            for column in ("Job First Detected", "Job Added Date"):
+                if prior.get(column):
+                    values[column] = prior[column]
+            previous_date, previous_instant = parse_publication(prior.get("Job Posted Date"))
+            if previous_date and (previous_instant is not None or job.published_at is None):
+                values["Job Posted Date"] = prior["Job Posted Date"]
+                values["Freshness"] = freshness(
+                    replace(job, posted_date=previous_date, published_at=previous_instant),
+                    now, settings.freshness,
+                ).value
+            if not values["Official Apply Link"]:
+                values["Official Apply Link"] = prior.get("Official Apply Link")
+            state = {
+                "Job ID": key, "Company ID": job.company_id, "Identity Keys": json.dumps(sorted(merged_keys)),
+                "Successful Misses": 0, "Description": job.description, "Employment Type": job.employment_type,
+                "Source Updated": format_timestamp(job.source_updated_at),
+                "Minimum Experience": job.minimum_experience, "Maximum Experience": job.maximum_experience,
+            }
+        if key in self.rows:
+            self.updated[key], self.updated_states[key] = values, state
+        else:
+            self.new[key], self.new_states[key] = values, state
+            if not prior and job.published_at and job.published_at <= now:
+                self.detection_ages.append((now - job.published_at).total_seconds() / 3600)
+        return key, True, bool(prior)
+
+    def lifecycle(self, verified, seen, threshold, now, min_interval=None):
+        for key, (_, state) in self.state.items():
+            if key not in self.rows or state.get("Company ID") not in verified:
+                continue
+            _, row = self.rows[key]
+            if row.get("ATS Platform") not in OFFICIAL_PLATFORMS:
+                continue
+            if key in seen:
+                if key not in self.updated:
+                    self.updated[key] = {"Job Status": "open", "Last Verified": format_timestamp(now)}
+                    self.updated_states[key] = state | {"Successful Misses": 0}
+                continue
+            if row.get("Job Status") == "closed":
+                continue
+            last_absence = timestamp(row.get("Last Verified"))
+            if min_interval and row.get("Job Status") == "unknown" and last_absence and now - last_absence < min_interval:
+                continue
+            misses = int(state.get("Successful Misses") or 0) + 1
+            self.updated_states[key] = state | {"Successful Misses": misses}
+            self.updated[key] = {"Job Status": "closed" if misses >= threshold else "unknown",
+                                 "Last Verified": format_timestamp(now)}
+
+    def persist(self, settings, sheet_id, discovered, now):
+        # Keep each new notification batch atomic with its job and state rows.
+        keys = list(self.new)
+        for start in range(0, len(keys), 30):
+            group = keys[start:start + 30]
+            rows = [self.new[key] for key in group]
+            writes = [self.store.append(JOBS, rows), self.store.append(STATE, [self.new_states[key] for key in group])]
+            if settings.notifications.enabled:
+                writes.append(self.store.append(QUEUE, [{
+                    "Batch ID": identifier("notification", *group), "Job IDs": json.dumps(group),
+                    "Created": format_timestamp(now), "Status": "Pending", "Attempts": 0,
+                    "Message": message_for(rows, discovered, now, sheet_id, settings.notifications.top_jobs,
+                                           settings.freshness),
+                }]))
+            self.store.batch(writes)
+        pending_states = []
+        writes = []
+        for key in self.updated.keys() | self.updated_states.keys():
+            if key in self.updated:
+                index, previous = self.rows[key]
+                delta = {col: val for col, val in self.updated[key].items() if val != previous.get(col)}
+                writes.extend(self.store.update(JOBS, index, delta))
+            state = self.updated_states.get(key)
+            if state is not None:
+                if key in self.state:
+                    index, previous = self.state[key]
+                    delta = {col: val for col, val in state.items() if val != previous.get(col)}
+                    writes.extend(self.store.update(STATE, index, delta))
+                else:
+                    pending_states.append(state)
+            if len(writes) >= 100:
+                self.store.batch(writes)
+                writes = []
+        if pending_states:
+            writes.append(self.store.append(STATE, pending_states))
+        self.store.batch(writes)
+
+
+def _marker(store, key, value):
+    for index, row in store.rows[CONFIG]:
+        if row.get("Key") == key:
+            return list(store.update(CONFIG, index, {"JSON Value": value}))
+    return [store.append(CONFIG, [{"Key": key, "JSON Value": value}])]
+
+
+def _retention(store, now, days):
+    cutoff = now - timedelta(days=days)
+    expired = []
+    for index, row in store.rows[LOGS]:
+        stamp = timestamp(row.get("Finished"))
+        if stamp and stamp < cutoff:
+            if expired and expired[-1][1] == index:
+                expired[-1][1] += 1
+            else:
+                expired.append([index, index + 1])
+    return [{"deleteDimension": {"range": {"sheetId": store.ids[LOGS], "dimension": "ROWS",
+                                           "startIndex": start, "endIndex": end}}}
+            for start, end in reversed(expired)]
+
+
+async def execute(store, settings, command, sheet_id, sender=None, dry_run=False, http=None, now=None):
+    now = now or datetime.now(UTC)
+    polling = settings.polling
+    http = http or HTTP(polling.concurrency, polling.request_timeout_seconds, polling.per_domain_interval_seconds,
+                        budget=polling.request_budget, deadline=polling.execution_deadline_seconds)
+    registry = Registry(store.rows[COMPANIES])
+    opportunities = Opportunities(store)
+    markers = {row.get("Key"): row.get("JSON Value") for _, row in store.rows[CONFIG]}
+    for company in list(registry.companies.values()):
+        if company.company_type in settings.profile.excluded_company_types:
+            if company.monitoring_status != "excluded":
+                registry.save(replace(company, monitoring_status="excluded"))
+        elif company.monitoring_status == "excluded":
+            registry.save(replace(company, monitoring_status="unresolved", next_scan_at=None))
+    discovery_due = command == "discover" or command == "run" and due(markers.get("system.discovery_due"), now)
+    check_closure = command in {"verify-jobs", "run"}
+    closure_cutoff = now - timedelta(minutes=polling.closure_minutes)
+    errors, fetched, eligible, duplicates, scanned = 0, 0, 0, 0, 0
+    seen, verified = set(), set()
+    provider_success, provider_failure = Counter(), Counter()
+    deferred = 0
+    delivered = failed_count = 0
+    if not dry_run and sender and settings.notifications.enabled:
+        delivered, failed_count = drain(store, sender)
+        errors += failed_count
+    updates = []
+    discovered_batches = []
+
+    def due_list(status, budget):
+        companies = (company for company in registry.companies.values() if company.monitoring_status == status
+                     and company.company_type not in settings.profile.excluded_company_types
+                     and (company.next_scan_at is None or company.next_scan_at <= now
+                          or command == "verify-jobs" and not company.consecutive_failures
+                          and (company.last_closure_at is None or company.last_closure_at <= closure_cutoff)))
+        oldest = datetime.min.replace(tzinfo=UTC)
+        return sorted(companies, key=lambda company: (
+            company.next_scan_at or oldest, -company.discovery_confidence, company.company_id
+        ))[:budget]
+
+    async def results(companies, operation):
+        async def one(company):
+            try:
+                return company, await operation(company), None
+            except (BudgetExceeded, UnsupportedPlatform) as error:
+                return company, None, error
+            except SourceError as error:
+                return company, None, str(error)
+            except (AttributeError, TypeError, ValueError, KeyError, IndexError, RecursionError):
+                return company, None, "Unexpected public source response schema."
+        return await asyncio.gather(*(one(company) for company in companies))
+
+    def failed(company, error, minutes):
+        nonlocal errors, deferred
+        if isinstance(error, BudgetExceeded):
+            deferred += 1
+            return
+        platform = error.platform if isinstance(error, UnsupportedPlatform) else company.ats_platform
+        provider_failure[platform or "unresolved"] += 1
+        errors += 1
+        count = company.consecutive_failures + 1
+        registry.save(replace(company, ats_platform=platform, consecutive_failures=count, last_error=str(error),
+                              next_scan_at=now + timedelta(minutes=min(1440, minutes * 2 ** min(count, 8)))))
+        LOG.warning("company_scan_failed company_id=%s reason=%s", company.company_id, error)
+
+    def interval(company, jobs):
+        tier = company.monitoring_tier
+        if tier == "inactive" or tier == "auto" and not jobs:
+            return polling.inactive_company_minutes
+        if tier == "high" or tier == "auto" and any(
+            job.location and re.search(r"\b(?:pune|bengaluru|bangalore)\b", job.location, re.I) for job in jobs
+        ):
+            return polling.job_minutes
+        return polling.regular_company_minutes
+
+    def record(jobs, company):
+        nonlocal fetched, eligible, duplicates
+        fetched += len(jobs)
+        for job in jobs:
+            key, accepted, duplicate = opportunities.observe(enrich(job), company, settings, now)
+            eligible += accepted
+            duplicates += duplicate
+            if key and job.ats_platform in OFFICIAL_PLATFORMS:
+                seen.add(key)
+
+    if discovery_due:
+        for name, website, career, category in SEEDS:
+            registry.register(company_candidate(name, website, "Bootstrap", now, career, category, .9))
+        try:
+            for company in await directory(http, now):
+                registry.register(company)
+        except BudgetExceeded:
+            deferred += 1
+        except SourceError as error:
+            errors += 1
+            LOG.warning("directory_failed reason=%s", error)
+        sources = [(f"wikidata_{city_id}", city_employers, (city,)) for city, city_id in CITIES.items()]
+        sources.append(("elevation", elevation_employers, ()))
+        for name, source, arguments in sources:
+            cursor = f"system.{name}_offset"
+            try:
+                leads, offset = await source(http, now, *arguments, offset=markers.get(cursor) or 0)
+            except BudgetExceeded:
+                deferred += 1
+                break
+            except (SourceError, ValueError, AttributeError):
+                errors += 1
+                LOG.warning("india_directory_failed source=%s", name)
+                continue
+            for company in leads:
+                registry.register(company)
+            updates.extend(_marker(store, cursor, offset))
+        for company, response, error in await results(
+            due_list("unresolved", polling.company_budget), lambda item: resolve(item, http, now)
+        ):
+            if error:
+                failed(company, error, polling.company_minutes)
+                continue
+            resolved, jobs = response
+            if resolved.company_type in settings.profile.excluded_company_types:
+                registry.save(replace(resolved, monitoring_status="excluded"))
+                continue
+            registry.save(replace(resolved, last_scanned_at=now, active_jobs=len(jobs),
+                                  next_scan_at=now if command == "discover" else now + timedelta(minutes=interval(resolved, jobs)),
+                                  consecutive_failures=0, last_error=None))
+            discovered_batches.append((resolved, jobs))
+            if command == "discover":
+                scanned += 1
+                provider_success[resolved.ats_platform or "unknown"] += 1
+        updates.extend(_marker(store, "system.discovery_due",
+                               format_timestamp(now + timedelta(minutes=polling.company_minutes))))
+
+    if command in {"scan", "run", "verify-jobs"}:
+        for company, jobs, error in await results(
+            due_list("active", polling.scan_budget),
+            lambda item: adapter_for(item).fetch(item, http, now),
+        ):
+            scanned += 1
+            if error:
+                failed(company, error, polling.job_minutes)
+                continue
+            provider_success[company.ats_platform or "unknown"] += 1
+            verify = (check_closure and company.ats_platform not in {"jsonld", "teamtailor"}
+                      and (company.last_closure_at is None or company.last_closure_at <= closure_cutoff))
+            registry.save(replace(company, last_scanned_at=now, active_jobs=len(jobs),
+                                  last_closure_at=now if verify else company.last_closure_at,
+                                  next_scan_at=now + timedelta(minutes=interval(company, jobs)),
+                                  consecutive_failures=0, last_error=None))
+            if verify:
+                verified.add(company.company_id)
+            record(jobs, company)
+        for company, jobs in discovered_batches:
+            scanned += 1
+            provider_success[company.ats_platform or "unknown"] += 1
+            record(jobs, company)
+
+    if command == "run":
+        def find_company(name, link, provider):
+            return registry.register(company_candidate(name, "", provider, now, career=link if link and board(link) else None, confidence=.4))
+
+        for provider, minutes in (("Himalayas", max(120, polling.remote_minutes)), ("Remotive", max(360, polling.remote_minutes))):
+            if dry_run and provider == "Remotive":
+                continue
+            marker = f"system.{provider.lower()}_due"
+            if not due(markers.get(marker), now):
+                continue
+            # Record the attempt before calling rate-limited feeds, including across crashes.
+            if not dry_run:
+                store.batch(_marker(store, marker, format_timestamp(now + timedelta(minutes=minutes))))
+            try:
+                jobs = await remote_feed(provider, http, now, find_company)
+            except BudgetExceeded:
+                deferred += 1
+                continue
+            except (SourceError, TypeError, ValueError, AttributeError):
+                errors += 1
+                LOG.warning("remote_feed_failed provider=%s", provider)
+                continue
+            if provider == "Remotive":
+                for job in jobs:
+                    record([job], registry.companies[job.company_id])
+
+    if check_closure:
+        opportunities.lifecycle(verified, seen, polling.closure_successful_misses, now,
+                                timedelta(minutes=polling.closure_minutes))
+
+    discovered = len(registry.companies.keys() - registry.original.keys())
+    if not dry_run:
+        opportunities.persist(settings, sheet_id, discovered, now)
+        store.batch(registry.writes(store))
+        store.batch(updates)
+        if sender and settings.notifications.enabled:
+            store.refresh_queue()
+            new_delivered, new_failed = drain(store, sender)
+            delivered += new_delivered
+            failed_count += new_failed
+            errors += new_failed
+    coverage = coverage_report(registry, now)
+    coverage.update({
+        "successful_scans": sum(provider_success.values()), "deferred": deferred,
+        "ats_succeeded": dict(provider_success), "ats_failed": dict(provider_failure),
+        "excluded_by_age": opportunities.age_exclusions, "unknown_dates": opportunities.unknown_dates,
+        "exclusions": opportunities.exclusion_counts,
+        "mean_detection_hours": round(sum(opportunities.detection_ages) / len(opportunities.detection_ages), 2)
+        if opportunities.detection_ages else None,
+        "detection_sample": len(opportunities.detection_ages),
+    })
+    finish = datetime.now(UTC)
+    summary = {
+        "Execution ID": uuid4().hex, "Started": format_timestamp(now), "Finished": format_timestamp(finish),
+        "Duration Seconds": round((finish - now).total_seconds(), 2), "Companies Discovered": discovered,
+        "Companies Scanned": scanned, "Jobs Fetched": fetched, "Eligible Jobs": eligible,
+        "New Jobs": len(opportunities.new), "Duplicates": duplicates, "Errors": errors,
+        "Notification Status": f"{delivered} delivered, {failed_count} failed",
+        "Coverage Metrics": json.dumps(coverage, sort_keys=True),
+    }
+    if not dry_run:
+        store.batch([*_retention(store, now, polling.log_retention_days), store.append(LOGS, [summary])])
+    return summary
+
+
+def coverage_report(registry, now):
+    companies = list(registry.companies.values())
+    active = [company for company in companies if company.monitoring_status == "active"]
+    return {
+        "registered": len(companies), "active": len(active),
+        "due": sum(company.next_scan_at is None or company.next_scan_at <= now for company in active),
+        "unsupported": sum(company.monitoring_status == "unresolved" and company.ats_platform
+                           not in {*OFFICIAL_PLATFORMS, None} for company in companies),
+        "unresolved": sum(company.monitoring_status == "unresolved" for company in companies),
+        "geography": dict(Counter(company.geography for company in companies)),
+        "company_type": dict(Counter(company.company_type or "Unknown" for company in companies)),
+        "ats": dict(Counter(company.ats_platform or "Unknown" for company in companies)),
+        "source": dict(Counter(company.discovery_source for company in companies)),
+    }

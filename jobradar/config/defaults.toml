@@ -1,0 +1,66 @@
+[profile]
+experience_years = 3
+preferred_experience = [3, 5]
+extended_experience = [2, 6]
+cities = ["Pune", "Bengaluru"]
+country = "India"
+remote_eligibility = ["india", "worldwide", "apac_india", "unknown"]
+target_roles = [
+    "Software Development Engineer II", "SDE-2", "Software Engineer II",
+    "Backend Software Engineer", "Backend Engineer", "Java Backend Developer",
+    "Java Software Engineer", "Microservices Engineer", "Member of Technical Staff",
+    "Intermediate Software Engineer", "Senior Software Engineer", "Platform Engineer",
+]
+excluded_roles = [
+    "Intern", "Fresher", "Frontend-only", "Non-engineering",
+    "Staff Engineer", "Principal Engineer", "Director",
+]
+preferred_company_types = ["product", "technology", "gcc", "startup", "saas", "fintech"]
+excluded_company_types = ["outsourcing", "staffing"]
+primary_skills = [
+    "Java", "Spring Boot", "Spring Framework", "REST APIs", "Microservices",
+    "Distributed systems", "PostgreSQL", "Redis", "RabbitMQ", "AWS", "Event-driven architecture",
+]
+additional_skills = [
+    "MongoDB", "MySQL", "Apache Lucene", "AWS Lambda", "AWS SQS", "AWS S3",
+    "AWS Batch", "AWS Cognito", "Docker", "Jenkins", "CI/CD", "JPA", "Hibernate",
+    "JUnit", "Mockito", "Grafana", "OAuth2", "JWT", "Database optimization",
+    "Caching", "Fault tolerance", "System design", "Production troubleshooting",
+]
+adjacent_knowledge = [
+    "Kafka", "Data structures and algorithms", "Low-level design", "High-level design",
+    "SOLID principles", "Design patterns",
+]
+
+[scoring]
+skills = 35
+role = 25
+experience = 20
+location = 15
+domain = 5
+
+[polling]
+job_minutes = 10
+company_minutes = 30
+remote_minutes = 10
+closure_minutes = 1440
+concurrency = 8
+request_timeout_seconds = 20
+per_domain_interval_seconds = 1
+closure_successful_misses = 2
+log_retention_days = 30
+company_budget = 12
+scan_budget = 60
+regular_company_minutes = 30
+inactive_company_minutes = 180
+request_budget = 300
+execution_deadline_seconds = 420
+
+[notifications]
+enabled = true
+top_jobs = 3
+
+[freshness]
+job_lookback_hours = 48
+fresh_job_hours = 24
+include_unknown_posted_date = true
