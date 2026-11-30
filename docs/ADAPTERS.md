@@ -2,10 +2,10 @@
 
 | Adapter | Supported public interface |
 |---|---|
-| Greenhouse | Published Job Board JSON. [Job Board API](https://docs.greenhouse.io/job-board.html) |
+| Greenhouse | Minimal published Job Board inventory and selectively fetched details. [Job Board API](https://docs.greenhouse.io/job-board.html) |
 | Lever | Published Postings JSON with skip/limit pagination and US/EU support. [Lever Postings API](https://github.com/lever/postings-api) |
 | Ashby | Public job-board JSON. Last publication is distinct from the original posting date. [Ashby API](https://developers.ashbyhq.com/docs/public-job-posting-api) |
-| SmartRecruiters | Public paginated postings plus details. [Posting API](https://developers.smartrecruiters.com/docs/posting-api) |
+| SmartRecruiters | Public paginated postings plus details where robots rules allow access. The current integration probe reported a policy denial. [Posting API](https://developers.smartrecruiters.com/docs/posting-api) |
 | Workable | Published account jobs with descriptions enabled. [Workable jobs endpoint](https://help.workable.com/hc/en-us/articles/115012771647-Using-the-Workable-API-to-create-a-careers-page) |
 | Recruitee | Careers Site offers where unauthenticated access exists. The provider lists a token requirement starting February 10, 2027. [Authentication](https://docs.recruitee.com/reference/authentication-1) |
 | Teamtailor | Public jobs RSS and linked job detail pages. [RSS guide](https://support.teamtailor.com/en/articles/11171756-rss-feed-how-to-guide) |

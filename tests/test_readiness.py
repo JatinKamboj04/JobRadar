@@ -167,7 +167,7 @@ class OperationsTests(unittest.TestCase):
             with self.subTest(tier=tier, expected=interval):
                 store = MemorySheets()
                 store.rows[COMPANIES].append((1, company_row(replace(company, monitoring_tier=tier))))
-                result = asyncio.run(execute(store, SETTINGS, "scan", "sheet", http=MockHTTP({"jobs": jobs}), now=NOW))
+                result = asyncio.run(execute(store, SETTINGS, "scan", "sheet", http=MockHTTP({"jobs": jobs, "meta": {"total": len(jobs)}}), now=NOW))
                 due = datetime.fromisoformat(store.rows[COMPANIES][0][1]["Next Scan"])
                 self.assertEqual(due, NOW + timedelta(minutes=interval))
                 self.assertEqual(result["Companies Scanned"], 1)

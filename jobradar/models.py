@@ -50,6 +50,7 @@ class Company:
     classification_confidence: float | None = None
     monitoring_tier: str = "auto"
     discovery_evidence: str | None = None
+    detail_cursor: str = ""
 
     def __post_init__(self) -> None:
         if not 0 <= self.discovery_confidence <= 1:

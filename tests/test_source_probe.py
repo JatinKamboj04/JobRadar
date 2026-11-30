@@ -11,7 +11,7 @@ from urllib.parse import urlsplit
 
 from jobradar.adapters import board
 from jobradar.cli import probe
-from jobradar.http import DNSFailure, HTTP, Response, RobotsRejected, SSRFRejected, _transport
+from jobradar.http import DNSFailure, HTTP, InvalidRobots, Response, RobotsRejected, SSRFRejected, _transport
 from jobradar.pipeline import company_row, execute
 from jobradar.sheets import COMPANIES, JOBS
 from test_pipeline import COMPANY, MemorySheets, MockHTTP, NOW, SETTINGS
@@ -53,7 +53,7 @@ class SourceProbeTests(unittest.IsolatedAsyncioTestCase):
             calls.append(url)
             return Response(200, {}, b"<html>Access denied</html>", url)
 
-        with self.assertRaises(RobotsRejected):
+        with self.assertRaises(InvalidRobots):
             await HTTP(1, 2, 0, transport).get("https://example.com/jobs")
         self.assertEqual(calls, ["https://example.com/robots.txt"])
 
@@ -67,7 +67,9 @@ class SourceProbeTests(unittest.IsolatedAsyncioTestCase):
             host, path = urlsplit(url).hostname, urlsplit(url).path
             status, body = 200, b"{}"
             if path == "/robots.txt":
-                status = 403 if host == "boards-api.greenhouse.io" else 404
+                status = 200 if host == "boards-api.greenhouse.io" else 404
+                if status == 200:
+                    body = b"User-agent: *\nDisallow: /"
             elif host == "api.ashbyhq.com":
                 body = b'{"jobs":[]}'
             elif host == "api.lever.co":
@@ -87,7 +89,7 @@ class SourceProbeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(results["Linear"]["outcome"], "empty")
         self.assertEqual(results["Linear"]["jobs_retrieved"], 0)
         self.assertEqual(results["Cloudflare"]["exception_type"], "RobotsRejected")
-        self.assertEqual(results["Cloudflare"]["http_status"], 403)
+        self.assertEqual(results["Cloudflare"]["http_status"], 200)
         self.assertEqual(results["Cloudflare"]["last_request_stage"], "robots")
         self.assertIsNone(results["Cloudflare"]["jobs_retrieved"])
         self.assertEqual(results["Zoox"]["outcome"], "ok")
@@ -109,7 +111,7 @@ class SourceProbeTests(unittest.IsolatedAsyncioTestCase):
         def response(url):
             if "/broken/" in url:
                 return DNSFailure("Public endpoint DNS resolution failed.")
-            return {"jobs": [{"id": 1, "title": "Backend Engineer", "location": {"name": "Pune"}}]}
+            return {"jobs": [{"id": 1, "title": "Backend Engineer", "location": {"name": "Pune"}}], "meta": {"total": 1}}
 
         summary = await execute(store, SETTINGS, "scan", "sheet", http=MockHTTP(response), now=NOW)
         self.assertEqual(summary["Errors"], 1)

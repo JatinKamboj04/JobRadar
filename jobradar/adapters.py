@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 from typing import Protocol
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from html.parser import HTMLParser
 from urllib.parse import parse_qsl, unquote_plus, urlencode, urljoin, urlsplit, urlunsplit
@@ -125,7 +126,7 @@ def board(candidate):
         slug = dict(parse_qsl(parts.query)).get("for", slug) if slug == "embed" else slug
         if re.fullmatch(r"[\w-]+", slug, flags=re.ASCII):
             region = "eu." if ".eu." in host else ""
-            return "greenhouse", f"https://boards-api.{region}greenhouse.io/v1/boards/{slug}/jobs?content=true"
+            return "greenhouse", f"https://boards-api.{region}greenhouse.io/v1/boards/{slug}/jobs"
     if valid_slug and host in {"jobs.lever.co", "jobs.eu.lever.co"}:
         region = "eu." if ".eu." in host else ""
         return "lever", f"https://api.{region}lever.co/v0/postings/{slug}?mode=json"
@@ -142,6 +143,24 @@ def board(candidate):
     if re.fullmatch(r"[a-z0-9-]+\.workable\.com", host) and host not in {"www.workable.com", "apply.workable.com"}:
         return "workable", f"https://www.workable.com/api/accounts/{host.split('.')[0]}?details=true"
     return None
+
+
+async def greenhouse_detail(job, company, http, now):
+    endpoint = board(company.career_page)
+    if endpoint is None or endpoint[0] != "greenhouse" or not re.fullmatch(r"[0-9]+", job.ats_job_id or ""):
+        raise ResponseParseError("Invalid Greenhouse detail identity.")
+    detail = await http.json(f"{endpoint[1]}/{job.ats_job_id}")
+    if not isinstance(detail, dict) or str(detail.get("id")) != job.ats_job_id or not isinstance(detail.get("content"), str):
+        raise ResponseParseError("Unexpected Greenhouse job detail response.")
+    calendar_date, published_at = parse_publication(detail.get("first_published"))
+    if published_at and published_at > now:
+        calendar_date, published_at = None, None
+    return replace(job, description=Document(detail["content"]).plain[:40000],
+                   posted_date=calendar_date or job.posted_date, published_at=published_at or job.published_at)
+
+
+class BoardConfigurationError(SourceError):
+    pass
 
 
 class Adapter(Protocol):
@@ -187,10 +206,13 @@ class PublicBoard:
     async def fetch(self, company, http, now):
         platform, endpoint = company.ats_platform, company.ats_endpoint
         if not endpoint or not company.career_page:
-            raise SourceError("Board has no validated source.")
+            raise BoardConfigurationError("Board has no validated source.")
         expected = board(company.career_page)
-        if expected != (platform, endpoint):
-            raise SourceError("Board endpoint does not match its career link.")
+        if expected is None or expected[0] != platform or endpoint not in {
+            expected[1], expected[1] + "?content=true" if platform == "greenhouse" else expected[1],
+        }:
+            raise BoardConfigurationError("Board endpoint does not match its career link.")
+        endpoint = expected[1]
         if platform == "teamtailor":
             return await rss_jobs(company, http, now)
         if platform == "lever":
@@ -221,8 +243,9 @@ class PublicBoard:
             data = await http.json(endpoint)
             rows = _items(data, "offers" if platform == "recruitee" else "jobs")
             if platform == "greenhouse":
-                metadata = data.get("meta") or {}
-                if "total" in metadata and metadata["total"] != len(rows):
+                metadata = data.get("meta")
+                total = metadata.get("total") if isinstance(metadata, dict) else None
+                if type(total) is not int or total != len(rows):
                     raise ResponseParseError("Greenhouse job inventory is incomplete.")
 
         result = []

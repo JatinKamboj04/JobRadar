@@ -55,6 +55,9 @@ regular_company_minutes = 30
 inactive_company_minutes = 180
 request_budget = 300
 execution_deadline_seconds = 420
+response_mib = 8
+ats_response_mib = 16
+greenhouse_detail_budget = 24
 
 [notifications]
 enabled = true

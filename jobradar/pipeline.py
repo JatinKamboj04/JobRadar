@@ -10,11 +10,11 @@ from datetime import UTC, datetime, timedelta
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
-from jobradar.adapters import board, identifier, optional_url
+from jobradar.adapters import board, greenhouse_detail, identifier, optional_url
 from jobradar.config import ConfigurationError, load_settings
 from jobradar.discovery import SEEDS, UnsupportedPlatform, adapter_for, company_candidate, directory, domain, employer_name, remote_feed, resolve
 from jobradar.freshness import Freshness, display_publication, freshness, parse_publication
-from jobradar.http import BudgetExceeded, HTTP, SourceError
+from jobradar.http import BudgetExceeded, HTTP, RobotsRejected, RobotsUnavailable, SourceError
 from jobradar.india import CITIES, city_employers, elevation_employers
 from jobradar.matching import enrich, exclusions, score
 from jobradar.models import Company, format_timestamp
@@ -76,6 +76,7 @@ def unpack_company(row):
         next_scan_at=timestamp(row.get("Next Scan")), active_jobs=int(row["Active Jobs"]) if row.get("Active Jobs") not in (None, "") else None,
         consecutive_failures=int(row.get("Consecutive Failures") or 0),
         discovery_evidence=row.get("Discovery Evidence"),
+        detail_cursor=str(row.get("Detail Cursor") or ""),
         geography=row.get("Geography") or "Unknown",
         classification_confidence=row.get("Classification Confidence") or None,
         monitoring_tier=row.get("Monitoring Tier") or "auto",
@@ -95,6 +96,7 @@ def company_row(company):
         "Monitoring Status": company.monitoring_status, "Last Error": company.last_error,
         "Geography": company.geography, "Classification Confidence": company.classification_confidence,
         "Monitoring Tier": company.monitoring_tier, "Discovery Evidence": company.discovery_evidence,
+        "Detail Cursor": company.detail_cursor,
         "Classification Review": "Review" if not company.company_type or company.company_type == "unknown"
         or (company.classification_confidence or 0) < .7 else "",
     }
@@ -396,7 +398,8 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
     now = now or datetime.now(UTC)
     polling = settings.polling
     http = http or HTTP(polling.concurrency, polling.request_timeout_seconds, polling.per_domain_interval_seconds,
-                        budget=polling.request_budget, deadline=polling.execution_deadline_seconds)
+                        budget=polling.request_budget, deadline=polling.execution_deadline_seconds,
+                        response_mib=polling.response_mib, ats_response_mib=polling.ats_response_mib)
     registry = Registry(store.rows[COMPANIES])
     opportunities = Opportunities(store)
     markers = {row.get("Key"): row.get("JSON Value") for _, row in store.rows[CONFIG]}
@@ -413,6 +416,9 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
     seen, verified = set(), set()
     provider_success, provider_failure = Counter(), Counter()
     deferred = 0
+    policy_blocked = 0
+    detail_budget = polling.greenhouse_detail_budget
+    partial_scans = 0
     delivered = failed_count = 0
     if not dry_run and sender and settings.notifications.enabled:
         delivered, failed_count = drain(store, sender)
@@ -435,7 +441,7 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
         async def one(company):
             try:
                 return company, await operation(company), None
-            except (BudgetExceeded, UnsupportedPlatform) as error:
+            except (BudgetExceeded, UnsupportedPlatform, RobotsRejected, RobotsUnavailable) as error:
                 return company, None, error
             except SourceError as error:
                 return company, None, str(error)
@@ -444,7 +450,7 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
         return await asyncio.gather(*(one(company) for company in companies))
 
     def failed(company, error, minutes):
-        nonlocal errors, deferred
+        nonlocal errors, deferred, policy_blocked
         if isinstance(error, BudgetExceeded):
             deferred += 1
             return
@@ -452,8 +458,12 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
         provider_failure[platform or "unresolved"] += 1
         errors += 1
         count = company.consecutive_failures + 1
-        registry.save(replace(company, ats_platform=platform, consecutive_failures=count, last_error=str(error),
-                              next_scan_at=now + timedelta(minutes=min(1440, minutes * 2 ** min(count, 8)))))
+        blocked = isinstance(error, RobotsRejected)
+        policy_blocked += blocked
+        next_delay = 1440 if isinstance(error, (RobotsRejected, RobotsUnavailable)) else min(1440, minutes * 2 ** min(count, 8))
+        label = f"Policy blocked · {error}" if blocked else str(error)
+        registry.save(replace(company, ats_platform=platform, consecutive_failures=count, last_error=label,
+                              next_scan_at=now + timedelta(minutes=next_delay)))
         LOG.warning("company_scan_failed company_id=%s reason=%s", company.company_id, error)
 
     def interval(company, jobs):
@@ -466,15 +476,46 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
             return polling.job_minutes
         return polling.regular_company_minutes
 
-    def record(jobs, company):
-        nonlocal fetched, eligible, duplicates
+    async def record(jobs, company):
+        nonlocal fetched, eligible, duplicates, detail_budget, deferred, errors
         fetched += len(jobs)
+        complete = True
+        cursor = company.detail_cursor
+        board_budget = min(8, detail_budget)
+        if company.ats_platform == "greenhouse":
+            jobs = sorted(jobs, key=lambda job: ((job.ats_job_id or "") <= cursor, job.ats_job_id or ""))
         for job in jobs:
+            if company.ats_platform == "greenhouse" and job.ats_platform == "greenhouse" and not job.description:
+                known = opportunities.index.get("id:" + job.job_id, set())
+                state = opportunities.state.get(next(iter(known), ""), (None, {}))[1]
+                if (state.get("Description") and job.source_updated_at
+                        and state.get("Source Updated") == format_timestamp(job.source_updated_at)):
+                    job = replace(job, description=state["Description"])
+                elif job.official_apply_url and not exclusions(enrich(job), company, settings.profile):
+                    if board_budget <= 0:
+                        deferred += 1
+                        complete = False
+                        continue
+                    detail_budget -= 1
+                    board_budget -= 1
+                    cursor = job.ats_job_id or cursor
+                    try:
+                        job = await greenhouse_detail(job, company, http, now)
+                    except BudgetExceeded:
+                        deferred += 1
+                        complete = False
+                        continue
+                    except SourceError as error:
+                        errors += 1
+                        complete = False
+                        LOG.warning("job_detail_failed company_id=%s reason=%s", company.company_id, error)
+                        continue
             key, accepted, duplicate = opportunities.observe(enrich(job), company, settings, now)
             eligible += accepted
             duplicates += duplicate
             if key and job.ats_platform in OFFICIAL_PLATFORMS:
                 seen.add(key)
+        return complete, cursor
 
     if discovery_due:
         for name, website, career, category in SEEDS:
@@ -533,19 +574,22 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
                 failed(company, error, polling.job_minutes)
                 continue
             provider_success[company.ats_platform or "unknown"] += 1
-            verify = (check_closure and company.ats_platform not in {"jsonld", "teamtailor"}
+            complete, cursor = await record(jobs, company)
+            partial_scans += not complete
+            verify = (complete and check_closure and company.ats_platform not in {"jsonld", "teamtailor"}
                       and (company.last_closure_at is None or company.last_closure_at <= closure_cutoff))
-            registry.save(replace(company, last_scanned_at=now, active_jobs=len(jobs),
+            registry.save(replace(company, last_scanned_at=now, active_jobs=len(jobs), detail_cursor=cursor,
                                   last_closure_at=now if verify else company.last_closure_at,
                                   next_scan_at=now + timedelta(minutes=interval(company, jobs)),
                                   consecutive_failures=0, last_error=None))
             if verify:
                 verified.add(company.company_id)
-            record(jobs, company)
         for company, jobs in discovered_batches:
             scanned += 1
             provider_success[company.ats_platform or "unknown"] += 1
-            record(jobs, company)
+            complete, cursor = await record(jobs, company)
+            partial_scans += not complete
+            registry.save(replace(registry.companies[company.company_id], detail_cursor=cursor))
 
     if command == "run":
         def find_company(name, link, provider):
@@ -571,7 +615,7 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
                 continue
             if provider == "Remotive":
                 for job in jobs:
-                    record([job], registry.companies[job.company_id])
+                    await record([job], registry.companies[job.company_id])
 
     if check_closure:
         opportunities.lifecycle(verified, seen, polling.closure_successful_misses, now,
@@ -591,6 +635,7 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
     coverage = coverage_report(registry, now)
     coverage.update({
         "successful_scans": sum(provider_success.values()), "deferred": deferred,
+        "policy_blocked_this_run": policy_blocked, "partial_scans": partial_scans,
         "ats_succeeded": dict(provider_success), "ats_failed": dict(provider_failure),
         "excluded_by_age": opportunities.age_exclusions, "unknown_dates": opportunities.unknown_dates,
         "exclusions": opportunities.exclusion_counts,
@@ -620,6 +665,8 @@ def coverage_report(registry, now):
         "due": sum(company.next_scan_at is None or company.next_scan_at <= now for company in active),
         "unsupported": sum(company.monitoring_status == "unresolved" and company.ats_platform
                            not in {*OFFICIAL_PLATFORMS, None} for company in companies),
+        "policy_blocked_registered": sum((company.last_error or "").startswith("Policy blocked ·")
+                                         for company in companies),
         "unresolved": sum(company.monitoring_status == "unresolved" for company in companies),
         "geography": dict(Counter(company.geography for company in companies)),
         "company_type": dict(Counter(company.company_type or "Unknown" for company in companies)),

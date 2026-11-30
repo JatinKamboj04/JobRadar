@@ -161,7 +161,7 @@ class AdapterTests(unittest.IsolatedAsyncioTestCase):
             "id": 17, "title": "Backend Engineer", "absolute_url": "https://job-boards.greenhouse.io/test/jobs/17",
             "location": {"name": "Pune"}, "updated_at": "2025-01-01T00:00:00Z",
             "content": "<p>Java</p>",
-        }]}), NOW)
+        }], "meta": {"total": 1}}), NOW)
         self.assertEqual(jobs[0].description, "Java")
         self.assertIsNone(jobs[0].posted_date)
         self.assertEqual(jobs[0].source_updated_at.year, 2025)
@@ -492,7 +492,7 @@ class PersistenceTests(unittest.TestCase):
                           ats_platform="greenhouse", ats_endpoint=board(CAREER_LINKS["greenhouse"])[1])
         store.rows[COMPANIES].append((1, company_row(company)))
         sender = Mock()
-        http = MockHTTP({"jobs": [{"id": 1, "title": "Backend Engineer", "location": {"name": "Pune"}}]})
+        http = MockHTTP({"jobs": [{"id": 1, "title": "Backend Engineer", "location": {"name": "Pune"}}], "meta": {"total": 1}})
         result = asyncio.run(execute(store, SETTINGS, "scan", "sheet", sender, True, http, NOW))
         self.assertEqual(result["New Jobs"], 1)
         self.assertEqual(store.batches, [])
@@ -505,14 +505,14 @@ class PersistenceTests(unittest.TestCase):
         candidate = company_candidate("Example", "https://example.com", "fixture", NOW, career)
         payload = {"jobs": [{"id": 17, "title": "Backend Engineer",
                              "absolute_url": "https://job-boards.greenhouse.io/test/jobs/17",
-                             "location": {"name": "Pune"}}]}
+                             "location": {"name": "Pune"}}], "meta": {"total": 1}}
         sender = Mock(return_value="16")
         with patch("jobradar.pipeline.SEEDS", ()), patch("jobradar.pipeline.directory", return_value=[candidate]), \
                 patch("jobradar.pipeline.city_employers", return_value=([], 0)), \
                 patch("jobradar.pipeline.elevation_employers", return_value=([], 0)), \
                 patch("jobradar.pipeline.remote_feed", return_value=[]):
-            result = asyncio.run(execute(store, SETTINGS, "run", "sheet", sender, http=MockHTTP(payload), now=NOW))
-            repeated = asyncio.run(execute(store, SETTINGS, "run", "sheet", sender, http=MockHTTP(payload),
+            result = asyncio.run(execute(store, SETTINGS, "run", "sheet", sender, http=MockHTTP(lambda url: {"id": 17, "content": "<p>Java</p>"} if url.endswith("/17") else payload), now=NOW))
+            repeated = asyncio.run(execute(store, SETTINGS, "run", "sheet", sender, http=MockHTTP(lambda url: {"id": 17, "content": "<p>Java</p>"} if url.endswith("/17") else payload),
                                            now=NOW + timedelta(minutes=11)))
         self.assertEqual(result["Companies Discovered"], 1)
         self.assertEqual(result["New Jobs"], 1)

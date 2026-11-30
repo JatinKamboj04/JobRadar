@@ -167,9 +167,12 @@ async def watch(store, config, credentials, sender):
 
 
 async def probe(settings):
-    from jobradar.adapters import board
+    from jobradar.adapters import BoardConfigurationError, board, greenhouse_detail
     from jobradar.discovery import SEEDS, company_candidate, resolve
-    from jobradar.http import HTTP, SourceError, diagnostic_url
+    from jobradar.http import (
+        BudgetExceeded, ConnectionFailure, DNSFailure, HTTP, HTTPStatusError,
+        RequestTimeout, RobotsRejected, RobotsUnavailable, SourceError, diagnostic_url,
+    )
 
     # Diagnostic boards are separate from the production bootstrap registry.
     boards = (*SEEDS,
@@ -177,7 +180,8 @@ async def probe(settings):
               ("SmartRecruiters", "https://www.smartrecruiters.com",
                "https://careers.smartrecruiters.com/smartrecruiters", "technology"))
     polling = settings.polling
-    failures = total_jobs = 0
+    hard_failures = total_jobs = 0
+    degraded = {}
     now = datetime.now(UTC)
 
     for name, website, career, category in boards:
@@ -191,15 +195,35 @@ async def probe(settings):
 
         http = HTTP(polling.concurrency, polling.request_timeout_seconds, polling.per_domain_interval_seconds,
                     budget=polling.request_budget, deadline=polling.execution_deadline_seconds,
-                    observe=observe)
+                    observe=observe, response_mib=polling.response_mib,
+                    ats_response_mib=polling.ats_response_mib)
         company = company_candidate(name, website, "Probe", now, career, category)
         try:
-            _, jobs = await resolve(company, http, now)
+            validated, jobs = await resolve(company, http, now)
+            if platform == "greenhouse" and jobs:
+                await greenhouse_detail(jobs[0], validated, http, now)
         except (SourceError, ValueError, TypeError, AttributeError, KeyError, IndexError, RecursionError) as error:
-            failures += 1
+            if isinstance(error, RobotsRejected):
+                outcome = "policy_blocked"
+            elif isinstance(error, RobotsUnavailable):
+                outcome = "provider_unavailable"
+            elif isinstance(error, (DNSFailure, ConnectionFailure, RequestTimeout, BudgetExceeded)):
+                outcome = "transient_failure"
+            elif isinstance(error, HTTPStatusError) and (
+                error.status in {408, 429} or 500 <= error.status <= 599
+            ):
+                outcome = "transient_failure"
+            elif isinstance(error, HTTPStatusError) and error.status in {401, 403, 404, 410}:
+                outcome = "provider_unavailable"
+            elif isinstance(error, (BoardConfigurationError, HTTPStatusError)):
+                outcome = "configuration_error"
+            else:
+                outcome = "implementation_error"
+            hard_failures += outcome in {"configuration_error", "implementation_error"}
+            degraded[name] = outcome
             count = None
             result = {
-                "outcome": "failed", "exception_type": type(error).__name__,
+                "outcome": outcome, "exception_type": type(error).__name__,
                 "message": str(error) if isinstance(error, SourceError) else "Unexpected job board response schema.",
             }
         else:
@@ -212,7 +236,12 @@ async def probe(settings):
             "last_request_stage": last_attempt.get("stage"),
             "http_status": last_attempt.get("http_status"),
         }), flush=True)
-    return 1 if failures or not total_jobs else 0
+    passed = not hard_failures and total_jobs > 0
+    print(json.dumps({"event": "ats_probe_summary", "passed": passed,
+                      "jobs_retrieved": total_jobs, "degraded_providers": degraded}), flush=True)
+    if degraded and os.environ.get("GITHUB_ACTIONS") == "true":
+        print("::warning::ATS coverage degraded. See ats_probe_summary for affected boards.", flush=True)
+    return 0 if passed else 1
 
 
 async def probe_india(settings):
@@ -221,7 +250,8 @@ async def probe_india(settings):
 
     polling = settings.polling
     http = HTTP(polling.concurrency, polling.request_timeout_seconds, polling.per_domain_interval_seconds,
-                budget=polling.request_budget, deadline=polling.execution_deadline_seconds)
+                budget=polling.request_budget, deadline=polling.execution_deadline_seconds,
+                response_mib=polling.response_mib, ats_response_mib=polling.ats_response_mib)
     now = datetime.now(UTC)
     operations = [(city, city_employers, (city,)) for city in CITIES]
     operations.append(("Elevation Capital", elevation_employers, ()))

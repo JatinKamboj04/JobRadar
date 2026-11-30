@@ -59,6 +59,9 @@ class Polling:
     inactive_company_minutes: int
     request_budget: int
     execution_deadline_seconds: int
+    response_mib: int
+    ats_response_mib: int
+    greenhouse_detail_budget: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,6 +153,8 @@ def load_settings(path: Path | None = None, overrides: dict | None = None) -> Se
         raise ConfigurationError("Scoring weights must be nonnegative and sum to 100.")
     if any(getattr(settings.polling, item.name) <= 0 for item in fields(settings.polling)):
         raise ConfigurationError("Polling values must be positive.")
+    if not 1 <= settings.polling.response_mib <= settings.polling.ats_response_mib <= 24:
+        raise ConfigurationError("Response limits must be ordered and between 1 and 24 MiB.")
     if settings.polling.closure_successful_misses < 2:
         raise ConfigurationError("Closure requires at least two successful scans with the job absent.")
     if settings.notifications.top_jobs < 0:
