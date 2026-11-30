@@ -51,11 +51,12 @@ class Company:
     monitoring_tier: str = "auto"
     discovery_evidence: str | None = None
     detail_cursor: str = ""
+    last_resolution_at: datetime | None = None
 
     def __post_init__(self) -> None:
         if not 0 <= self.discovery_confidence <= 1:
             raise ValueError("Discovery confidence must be between 0 and 1.")
-        _normalize_timestamps(self, "added_at", "last_scanned_at", "next_scan_at", "last_closure_at")
+        _normalize_timestamps(self, "added_at", "last_scanned_at", "next_scan_at", "last_closure_at", "last_resolution_at")
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

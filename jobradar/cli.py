@@ -243,24 +243,62 @@ async def probe(settings):
 
 
 async def probe_india(settings):
-    from jobradar.http import HTTP, SourceError
-    from jobradar.india import CITIES, city_employers, elevation_employers
+    from jobradar.http import (
+        BudgetExceeded, ConnectionFailure, DNSFailure, HTTP, HTTPStatusError,
+        RequestTimeout, ResponseParseError, RobotsRejected, RobotsUnavailable, SourceError,
+    )
+    from jobradar.india import CITIES, INDIA_TECH, appsutra_employers, city_employers, elevation_employers
 
     polling = settings.polling
-    http = HTTP(polling.concurrency, polling.request_timeout_seconds, polling.per_domain_interval_seconds,
-                budget=polling.request_budget, deadline=polling.execution_deadline_seconds,
-                response_mib=polling.response_mib, ats_response_mib=polling.ats_response_mib)
     now = datetime.now(UTC)
     operations = [(city, city_employers, (city,)) for city in CITIES]
-    operations.append(("Elevation Capital", elevation_employers, ()))
-    success = True
+    operations[:0] = [("Elevation Capital", elevation_employers, ()), ("AppSutra", appsutra_employers, ())]
+    operations.append((INDIA_TECH, city_employers, (INDIA_TECH,)))
+    total = hard_failures = 0
+    degraded = {}
+    def observe(attempt):
+        last_attempt.update(attempt)
+        print(json.dumps({"source": label} | attempt), flush=True)
+
+    http = HTTP(polling.concurrency, polling.request_timeout_seconds, polling.per_domain_interval_seconds,
+                budget=polling.request_budget, deadline=polling.execution_deadline_seconds,
+                response_mib=polling.response_mib, ats_response_mib=polling.ats_response_mib, observe=observe)
     for label, operation, arguments in operations:
+        last_attempt = {}
+        metrics = {}
         try:
-            companies, _ = await operation(http, now, *arguments)
-        except (SourceError, ValueError, TypeError, AttributeError):
-            print(f"{label}: public discovery check failed.", file=sys.stderr)
-            success = False
-            continue
-        print(f"{label}: {len(companies)} public employer leads.")
-        success &= bool(companies)
-    return 0 if success else 1
+            options = {"metrics": metrics} if label == "Elevation Capital" else {}
+            companies, offset = await operation(http, now, *arguments, **options)
+        except (SourceError, ValueError, TypeError, AttributeError) as error:
+            if isinstance(error, RobotsRejected):
+                outcome = "policy_blocked"
+            elif isinstance(error, (RobotsUnavailable, HTTPStatusError, DNSFailure, RequestTimeout,
+                                    ConnectionFailure, BudgetExceeded)):
+                outcome = "provider_unavailable"
+                if isinstance(error, HTTPStatusError) and error.status == 400:
+                    outcome = "configuration_error"
+            elif isinstance(error, (ResponseParseError, ValueError, TypeError, AttributeError)):
+                outcome = "parsing_error"
+            else:
+                outcome = "failed"
+            hard_failures += outcome in {"parsing_error", "configuration_error", "failed"}
+            degraded[label] = outcome
+            count = offset = None
+            message = str(error) if isinstance(error, SourceError) else "Unexpected discovery response."
+            exception = type(error).__name__
+            http_status = getattr(error, "status", last_attempt.get("http_status"))
+        else:
+            count = len(companies)
+            total += count
+            outcome = "ok" if count else "empty"
+            message = exception = None
+            http_status = last_attempt.get("http_status")
+        print(json.dumps({"event": "india_source_probe", "source": label, "outcome": outcome,
+                          "leads": count, "next_offset": offset, "exception_type": exception,
+                          "message": message, "last_request": last_attempt or None,
+                          "http_status": http_status,
+                          "profiles": metrics}), flush=True)
+    passed = not hard_failures and total > 0
+    print(json.dumps({"event": "india_probe_summary", "passed": passed, "leads": total,
+                      "degraded_sources": degraded}), flush=True)
+    return 0 if passed else 1

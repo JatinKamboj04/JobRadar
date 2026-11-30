@@ -55,6 +55,7 @@ def classify(document, existing=None):
         ("outsourcing", r"outsourcing (?:company|services|partner)|offshore outsourcing|it services and consulting"),
         ("fintech", r"fintech|payment processing|digital banking"),
         ("saas", r"software as a service|\bsaas\b"),
+        ("gcc", r"\b(?:our|its|operates a|established a) global capabilit(?:y|ies) cent(?:er|re)\b"),
     ):
         if re.search(pattern, document[:14000], re.I):
             return category
@@ -63,12 +64,26 @@ def classify(document, existing=None):
 
 async def directory(http, now):
     response = await http.get(DIRECTORY)
-    companies = []
+    companies = [
+        company_candidate(values["title"], values["website"], DIRECTORY_SOURCE, now,
+                          values.get("careers_url"), classify(description))
+        for values, description in archive_profiles(
+            response.body, r"[^/]+/src/companies/[^/]+\.md", "title|website|careers_url"
+        )
+        if values.get("title") and optional_url(values.get("website"))
+    ]
+    if not companies:
+        raise SourceError("Employer directory did not contain company candidates.")
+    return companies
+
+
+def archive_profiles(body, pattern, fields):
+    """Read bounded Markdown records as data without extracting files."""
     try:
-        with zipfile.ZipFile(io.BytesIO(response.body)) as archive:
+        with zipfile.ZipFile(io.BytesIO(body)) as archive:
             total = 0
             for entry in archive.infolist():
-                if not re.fullmatch(r"[^/]+/src/companies/[^/]+\.md", entry.filename) or entry.file_size > 64000:
+                if not re.fullmatch(pattern, entry.filename) or entry.file_size > 64000:
                     continue
                 total += entry.file_size
                 if total > 24 * 1024 * 1024:
@@ -77,17 +92,13 @@ async def directory(http, now):
                 front = raw.split("---", 2)
                 if len(front) != 3 or front[0].strip():
                     continue
-                values = {}
-                for match in re.finditer(r"^(title|website|careers_url):[ \t]*(.+)$", front[1], re.M):
-                    values[match[1]] = match[2].strip().strip("'\042")
-                if values.get("title") and optional_url(values.get("website")):
-                    companies.append(company_candidate(values["title"], values["website"], DIRECTORY_SOURCE,
-                                                       now, values.get("careers_url"), classify(front[2])))
+                values = {
+                    match[1]: match[2].strip().strip("'\042")
+                    for match in re.finditer(rf"^({fields}):[ \t]*(.+)$", front[1], re.M)
+                }
+                yield values, front[2]
     except (zipfile.BadZipFile, OSError, RuntimeError, NotImplementedError):
         raise SourceError("Unable to read the employer directory archive.") from None
-    if not companies:
-        raise SourceError("Employer directory did not contain company candidates.")
-    return companies
 
 
 class UnsupportedPlatform(SourceError):
@@ -119,33 +130,44 @@ async def resolve(company, http, now):
     candidates = [company.career_page] if company.career_page else []
     category = company.company_type
     website = company.official_website
+    root = domain(website)
+
+    def first_party(url):
+        host = domain(url)
+        return bool(root and (host == root or host.endswith("." + root)))
+
+    last_error = None
     if website and not candidates:
         response = await http.get(website)
+        if not first_party(response.url):
+            raise SourceError("Employer homepage redirected outside its known domain.")
         homepage = Document(response.body.decode("utf-8", "replace"))
         category = classify(homepage.plain, category)
         candidates.extend(
             link for href in homepage.links
             if (link := optional_url(urljoin(response.url, href)))
-            and (board(link) or observed_unsupported(link) or domain(link) == domain(response.url) and re.search(
+            and (board(link) or observed_unsupported(link) or first_party(link) and re.search(
                 r"career|(?:^|/)jobs|join-us|work-with-us", urlsplit(link).path, re.I
             ))
         )
     unsupported = None
-    for candidate in list(dict.fromkeys(candidates))[:4]:
+    candidates = sorted(dict.fromkeys(candidates), key=lambda link: not bool(board(link)))
+    for candidate in candidates[:4]:
         unsupported = unsupported or observed_unsupported(candidate)
         detected = board(candidate)
         response = None
-        if not detected and domain(candidate) == domain(website):
+        if not detected and first_party(candidate):
             try:
                 response = await http.get(candidate)
             except BudgetExceeded:
                 raise
-            except SourceError:
+            except SourceError as error:
+                last_error = error
                 continue
             candidate = response.url
             unsupported = unsupported or observed_unsupported(candidate)
             detected = board(candidate)
-        if not detected and response and domain(candidate) == domain(website):
+        if not detected and response and first_party(candidate):
             page = Document(response.body.decode("utf-8", "replace"))
             for href in page.links:
                 link = optional_url(urljoin(candidate, href))
@@ -159,21 +181,37 @@ async def resolve(company, http, now):
             resolved = replace(company, career_page=candidate, ats_platform=platform, ats_endpoint=endpoint,
                                company_type=category or "unknown", discovery_confidence=max(.8, company.discovery_confidence),
                                classification_confidence=company.classification_confidence or (.6 if category and category != "unknown" else None))
-            jobs = await PUBLIC_ADAPTER.fetch(resolved, http, now)
+            try:
+                jobs = await PUBLIC_ADAPTER.fetch(resolved, http, now)
+            except BudgetExceeded:
+                raise
+            except SourceError as error:
+                error.resolution_candidate = replace(company, career_page=candidate, company_type=category,
+                                                     classification_confidence=resolved.classification_confidence)
+                last_error = error
+                continue
             return replace(resolved, monitoring_status="active"), jobs
-        if response and domain(candidate) == domain(website):
+        if response and first_party(candidate):
             resolved = replace(company, career_page=candidate, ats_platform="jsonld", ats_endpoint=candidate,
                                company_type=category or "unknown")
             try:
                 jobs = await STRUCTURED_ADAPTER.fetch(resolved, http, now)
             except BudgetExceeded:
                 raise
-            except SourceError:
+            except SourceError as error:
+                last_error = error
                 continue
             return replace(resolved, monitoring_status="active"), jobs
     if unsupported:
-        raise UnsupportedPlatform(unsupported)
-    raise SourceError("No supported career endpoint was validated.")
+        error = UnsupportedPlatform(unsupported)
+    else:
+        error = last_error or SourceError("No supported career endpoint was validated.")
+    if not hasattr(error, "resolution_candidate"):
+        error.resolution_candidate = replace(
+            company, company_type=category, classification_confidence=company.classification_confidence
+            or (.6 if category and category != "unknown" else None),
+        )
+    raise error
 
 
 def adapter_for(company):

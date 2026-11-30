@@ -247,7 +247,7 @@ def diagnostic_url(url):
         return None
     path = parts.path
     if not re.fullmatch(
-        r"/(?:robots\.txt|posting-api/job-board/[\w-]+|v1/boards/[\w-]+/jobs(?:/[0-9]+)?|v0/postings/[\w-]+"
+        r"/(?:robots\.txt|sparql|portfolio(?:/[a-z0-9-]+)?|our-companies|companies/[a-z0-9-]+|posting-api/job-board/[\w-]+|v1/boards/[\w-]+/jobs(?:/[0-9]+)?|v0/postings/[\w-]+"
         r"|v1/companies/[\w-]+/postings(?:/[\w-]+)?|api/offers|api/accounts/[\w-]+|jobs\.rss)",
         path, flags=re.ASCII,
     ):
@@ -275,6 +275,7 @@ class HTTP:
         self.robots = {}
         self.robots_expire = {}
         self.robots_errors = {}
+        self.throttled_hosts = set()
         self.ashby_robots_401 = False
         self.remaining = budget
         self.deadline = self.clock() + deadline
@@ -311,6 +312,8 @@ class HTTP:
         async with lock:
             attempts = 1 if host == "remotive.com" else 3
             for attempt in range(attempts):
+                if host in self.throttled_hosts:
+                    raise HTTPStatusError(429, "Wikidata rate limited this execution.")
                 self.check_budget()
                 previous_start = self.last.get(host)
                 if previous_start is not None:
@@ -339,6 +342,9 @@ class HTTP:
                         raise
                 else:
                     self.report(url, stage=stage, status=response.status)
+                    if host == "query.wikidata.org" and response.status == 429:
+                        self.throttled_hosts.add(host)
+                        raise HTTPStatusError(429, "Wikidata rate limited this execution.")
                     if response.status not in {408, 429, 500, 502, 503, 504} or attempt == attempts - 1:
                         return response
                     retry = response.headers.get("retry-after", "")
@@ -422,6 +428,8 @@ class HTTP:
                 raise RobotsRejected("Endpoint excluded by robots.txt policy.")
             cached = self.cache.get(url)
             headers = {}
+            if host == "query.wikidata.org" and parts.path == "/sparql":
+                headers["Accept"] = "application/sparql-results+json"
             if cached:
                 if tag := cached.headers.get("etag"):
                     headers["If-None-Match"] = tag

@@ -510,6 +510,7 @@ class PersistenceTests(unittest.TestCase):
         with patch("jobradar.pipeline.SEEDS", ()), patch("jobradar.pipeline.directory", return_value=[candidate]), \
                 patch("jobradar.pipeline.city_employers", return_value=([], 0)), \
                 patch("jobradar.pipeline.elevation_employers", return_value=([], 0)), \
+                patch("jobradar.pipeline.appsutra_employers", return_value=([], 0)), \
                 patch("jobradar.pipeline.remote_feed", return_value=[]):
             result = asyncio.run(execute(store, SETTINGS, "run", "sheet", sender, http=MockHTTP(lambda url: {"id": 17, "content": "<p>Java</p>"} if url.endswith("/17") else payload), now=NOW))
             repeated = asyncio.run(execute(store, SETTINGS, "run", "sheet", sender, http=MockHTTP(lambda url: {"id": 17, "content": "<p>Java</p>"} if url.endswith("/17") else payload),
