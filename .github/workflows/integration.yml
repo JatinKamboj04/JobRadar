@@ -35,7 +35,23 @@ jobs:
       - name: Mocked tests
         run: python -m pytest -m 'not integration'
       - name: Require real ATS retrieval and report degraded provider coverage
-        run: python -m jobradar probe-sources
+        shell: bash
+        run: |
+          probe_log=$(mktemp)
+          trap 'rm -f "$probe_log"' EXIT
+          probe_status=0
+          python -m jobradar probe-sources | tee "$probe_log" || probe_status=$?
+          python - "$probe_log" <<'PYTHON'
+          import json
+          import sys
+
+          with open(sys.argv[1], encoding="utf-8") as output:
+              for line in output:
+                  event = json.loads(line)
+                  if event.get("event") == "ats_probe_summary" and event["degraded_providers"]:
+                      print("::warning::ATS coverage degraded. See ats_probe_summary for affected boards.")
+          PYTHON
+          exit "$probe_status"
       - name: Sheets initialization and Telegram delivery
         env:
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}

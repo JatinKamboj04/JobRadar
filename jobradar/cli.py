@@ -239,8 +239,6 @@ async def probe(settings):
     passed = not hard_failures and total_jobs > 0
     print(json.dumps({"event": "ats_probe_summary", "passed": passed,
                       "jobs_retrieved": total_jobs, "degraded_providers": degraded}), flush=True)
-    if degraded and os.environ.get("GITHUB_ACTIONS") == "true":
-        print("::warning::ATS coverage degraded. See ats_probe_summary for affected boards.", flush=True)
     return 0 if passed else 1
 
 

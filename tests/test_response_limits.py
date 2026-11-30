@@ -3,6 +3,7 @@
 import gzip
 import io
 import json
+import os
 import unittest
 from contextlib import redirect_stdout
 from dataclasses import replace
@@ -99,12 +100,17 @@ class SourceAvailabilityTests(unittest.IsolatedAsyncioTestCase):
         def client(concurrency, timeout, interval, **kwargs):
             return HTTP(concurrency, timeout, 0, transport, **kwargs)
 
-        output = io.StringIO()
-        with patch("jobradar.http.HTTP", side_effect=client), redirect_stdout(output):
-            self.assertEqual(await probe(SETTINGS), 0)
-        summary = json.loads(output.getvalue().splitlines()[-1])
-        self.assertEqual(summary["jobs_retrieved"], 1)
-        self.assertEqual(summary["degraded_providers"], {"SmartRecruiters": "policy_blocked"})
+        for environment in ({}, {"GITHUB_ACTIONS": "true"}):
+            with self.subTest(environment=environment):
+                output = io.StringIO()
+                with patch.dict(os.environ, environment, clear=True), \
+                        patch("jobradar.http.HTTP", side_effect=client), redirect_stdout(output):
+                    self.assertEqual(await probe(SETTINGS), 0)
+                events = [json.loads(line) for line in output.getvalue().splitlines()]
+                summary = events[-1]
+                self.assertEqual(summary["event"], "ats_probe_summary")
+                self.assertEqual(summary["jobs_retrieved"], 1)
+                self.assertEqual(summary["degraded_providers"], {"SmartRecruiters": "policy_blocked"})
 
     async def test_greenhouse_legacy_registry_uses_minimal_list_and_validates_detail(self):
         career = "https://job-boards.greenhouse.io/test"
