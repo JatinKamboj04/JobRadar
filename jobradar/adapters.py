@@ -10,7 +10,7 @@ from urllib.parse import parse_qsl, unquote_plus, urlencode, urljoin, urlsplit, 
 from xml.etree import ElementTree
 
 from jobradar.freshness import parse_publication
-from jobradar.http import HTTP, SourceError, public_url
+from jobradar.http import ResponseParseError, HTTP, SourceError, public_url
 from jobradar.models import Company, Job, JobStatus, WorkMode
 
 
@@ -151,7 +151,7 @@ class Adapter(Protocol):
 def _items(data, key):
     value = data.get(key) if isinstance(data, dict) and key else data
     if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
-        raise SourceError("Unexpected job board response schema.")
+        raise ResponseParseError("Unexpected job board response schema.")
     return value
 
 
@@ -165,7 +165,7 @@ def query(url, **values):
 def normalized(company, now, raw_id, title, description, location, source, apply=None,
                publication=None, modification=None, employment=None, mode=None):
     if isinstance(raw_id, bool) or not isinstance(raw_id, (int, str)) or not str(raw_id).strip() or not text(title).strip():
-        raise SourceError("Job board returned a listing without identity or title.")
+        raise ResponseParseError("Job board returned a listing without identity or title.")
     raw_id = str(raw_id)
     source = optional_url(source) or company.career_page or company.official_website
     calendar_date, published_at = parse_publication(publication)
@@ -209,12 +209,12 @@ class PublicBoard:
                 page = _items(response, "content")
                 total = response.get("totalFound")
                 if not isinstance(total, int) or not page and offset < total:
-                    raise SourceError("Incomplete SmartRecruiters pagination.")
+                    raise ResponseParseError("Incomplete SmartRecruiters pagination.")
                 rows.extend(page)
                 if len(rows) >= total:
                     break
                 if len(page) != 100:
-                    raise SourceError("Incomplete SmartRecruiters page.")
+                    raise ResponseParseError("Incomplete SmartRecruiters page.")
             else:
                 raise SourceError("SmartRecruiters pagination did not terminate.")
         else:
@@ -223,7 +223,7 @@ class PublicBoard:
             if platform == "greenhouse":
                 metadata = data.get("meta") or {}
                 if "total" in metadata and metadata["total"] != len(rows):
-                    raise SourceError("Greenhouse job inventory is incomplete.")
+                    raise ResponseParseError("Greenhouse job inventory is incomplete.")
 
         result = []
         for item in rows:
@@ -279,7 +279,7 @@ class PublicBoard:
                           WorkMode.REMOTE if location.get("remote") else None)
             result.append(normalized(company, now, *fields))
         if len({job.job_id for job in result}) != len(result):
-            raise SourceError("Board returned duplicate identities across pages.")
+            raise ResponseParseError("Board returned duplicate identities across pages.")
         return result
 
 
@@ -294,7 +294,7 @@ def xml_document(body):
     try:
         return ElementTree.fromstring(body)
     except (ElementTree.ParseError, ValueError):
-        raise SourceError("Invalid public XML response.") from None
+        raise ResponseParseError("Invalid public XML response.") from None
 
 
 async def rss_jobs(company, http, now):
@@ -302,7 +302,7 @@ async def rss_jobs(company, http, now):
     root = xml_document(response.body)
     channel = root.find("channel") if root.tag == "rss" else None
     if channel is None:
-        raise SourceError("Unexpected Teamtailor RSS response.")
+        raise ResponseParseError("Unexpected Teamtailor RSS response.")
     jobs = []
     for item in channel.findall("item"):
         link = optional_url(item.findtext("link"))

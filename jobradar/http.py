@@ -14,9 +14,30 @@ from urllib.parse import urljoin, urlsplit
 
 AGENT = "JobRadar"
 MAX_BYTES = 8 * 1024 * 1024
+REDIRECTS = {301, 302, 303, 307, 308}
 
 
 class SourceError(RuntimeError):
+    pass
+
+
+class DNSFailure(SourceError):
+    pass
+
+
+class SSRFRejected(SourceError):
+    pass
+
+
+class RequestTimeout(SourceError):
+    pass
+
+
+class RobotsRejected(SourceError):
+    pass
+
+
+class ResponseParseError(SourceError):
     pass
 
 
@@ -58,7 +79,7 @@ def public_url(url):
             raise ValueError
         return parts
     except (TypeError, ValueError):
-        raise SourceError("Rejected non-public HTTPS URL.") from None
+        raise SSRFRejected("Rejected non-public HTTPS URL.") from None
 
 
 def _transport(url, timeout, headers):
@@ -66,11 +87,13 @@ def _transport(url, timeout, headers):
     try:
         entries = socket.getaddrinfo(parts.hostname, 443, type=socket.SOCK_STREAM)
         addresses = {entry[4][0] for entry in entries}
-        if not addresses or any(
+        if not addresses:
+            raise DNSFailure("Public endpoint DNS returned no addresses.")
+        if any(
             not ipaddress.ip_address(address).is_global or ipaddress.ip_address(address).is_multicast
             for address in addresses
         ):
-            raise SourceError("Rejected non-public DNS address.")
+            raise SSRFRejected("Rejected non-public DNS address.")
         connection = http.client.HTTPSConnection(parts.hostname, timeout=timeout, context=ssl.create_default_context())
         address = sorted(addresses, key=lambda item: ":" in item)[0]
         # The TLS hostname stays original while the socket uses the vetted IP.
@@ -85,7 +108,7 @@ def _transport(url, timeout, headers):
             chunks = bytearray()
             while len(chunks) <= MAX_BYTES:
                 if time.monotonic() > end:
-                    raise SourceError("Public endpoint response exceeded time limit.")
+                    raise RequestTimeout("Public endpoint response exceeded time limit.")
                 chunk = response.read1(min(65536, MAX_BYTES + 1 - len(chunks)))
                 if not chunk:
                     break
@@ -96,8 +119,14 @@ def _transport(url, timeout, headers):
             return Response(response.status, {k.lower(): v for k, v in response.getheaders()}, body, url)
         finally:
             connection.close()
+    except socket.gaierror:
+        raise DNSFailure("Public endpoint DNS resolution failed.") from None
+    except TimeoutError:
+        raise RequestTimeout("Public endpoint request timed out.") from None
+    except ssl.SSLError:
+        raise SourceError("Public endpoint TLS validation or handshake failed.") from None
     except (OSError, http.client.HTTPException, UnicodeError):
-        raise SourceError("Public endpoint connection failed or timed out.") from None
+        raise SourceError("Public endpoint connection or HTTP protocol failed.") from None
 
 
 def parse_robots(body, path):
@@ -136,15 +165,32 @@ def parse_robots(body, path):
     return max(matches, default=(0, True))[1], delay
 
 
+def diagnostic_url(url):
+    """Expose public board routes only. Never log query strings or redirect tokens."""
+    try:
+        parts = public_url(url)
+    except SSRFRejected:
+        return None
+    path = parts.path
+    if not re.fullmatch(
+        r"/(?:robots\.txt|posting-api/job-board/[\w-]+|v1/boards/[\w-]+/jobs|v0/postings/[\w-]+"
+        r"|v1/companies/[\w-]+/postings(?:/[\w-]+)?|api/offers|api/accounts/[\w-]+|jobs\.rss)",
+        path, flags=re.ASCII,
+    ):
+        path = "/[redacted]"
+    return f"https://{parts.hostname}{path}"
+
+
 class HTTP:
     def __init__(self, concurrency, timeout, interval, transport=_transport, *, budget=300, deadline=420,
-                 clock=time.monotonic, sleep=asyncio.sleep):
+                 clock=time.monotonic, sleep=asyncio.sleep, observe=None):
         self.limit = asyncio.Semaphore(concurrency)
         self.timeout = timeout
         self.interval = interval
         self.transport = transport
         self.clock = clock
         self.sleep = sleep
+        self.observe = observe
         self.locks = {}
         self.robots_locks = {}
         self.last = {}
@@ -162,7 +208,15 @@ class HTTP:
             raise BudgetExceeded("Public request deadline would be exceeded.")
         await self.sleep(seconds)
 
-    async def _request(self, url, headers=None, delay=0):
+    def report(self, url, *, stage, status=None, error=None):
+        if self.observe is not None:
+            self.observe({
+                "event": "http_attempt", "stage": stage, "url": diagnostic_url(url), "http_status": status,
+                "exception_type": type(error).__name__ if error else None,
+                "message": str(error) if error else None,
+            })
+
+    async def _request(self, url, headers=None, delay=0, *, stage="endpoint"):
         host = public_url(url).hostname
         lock = self.locks.setdefault(host, asyncio.Lock())
         async with lock:
@@ -180,12 +234,15 @@ class HTTP:
                         self.remaining -= 1
                         self.last[host] = self.clock()
                         response = await asyncio.to_thread(self.transport, url, min(self.timeout, max(.1, self.deadline - self.clock())), headers or {})
-                except BudgetExceeded:
+                except (BudgetExceeded, SSRFRejected) as error:
+                    self.report(url, stage=stage, error=error)
                     raise
-                except SourceError:
+                except SourceError as error:
+                    self.report(url, stage=stage, error=error)
                     if attempt == attempts - 1:
                         raise
                 else:
+                    self.report(url, stage=stage, status=response.status)
                     if response.status not in {408, 429, 500, 502, 503, 504} or attempt == attempts - 1:
                         return response
                     retry = response.headers.get("retry-after", "")
@@ -200,28 +257,45 @@ class HTTP:
                 await self._pause(2 ** attempt + random.random())
         raise AssertionError("unreachable")
 
+    async def _robots_response(self, url):
+        # RFC 9309 requires following robots redirects. The original host
+        # owns the policy, while every redirect target passes SSRF checks.
+        for hop in range(6):
+            try:
+                response = await self._request(url, stage="robots")
+            except SSRFRejected as error:
+                self.report(url, stage="robots_policy", error=error)
+                raise
+            if response.status not in REDIRECTS or not response.headers.get("location"):
+                return response
+            if hop < 5:
+                url = urljoin(url, response.headers["location"])
+        raise RobotsRejected("robots.txt exceeded its redirect limit.")
+
     async def get(self, url, *, same_origin=False):
         origin = public_url(url).hostname
         for _ in range(6):
             parts = public_url(url)
             host = parts.hostname
             if same_origin and host != origin:
-                raise SourceError("Source redirected outside its verified API host.")
+                raise SSRFRejected("Source redirected outside its verified API host.")
             lock = self.robots_locks.setdefault(host, asyncio.Lock())
             async with lock:
                 if host not in self.robots:
-                    rules = await self._request(f"https://{host}/robots.txt")
+                    rules = await self._robots_response(f"https://{host}/robots.txt")
                     if rules.status == 200:
-                        self.robots[host] = rules.body.decode("utf-8", "replace")
+                        policy = rules.body.decode("utf-8-sig", "replace")
+                        # An HTML challenge or error document is not a robots policy.
+                        self.robots[host] = None if policy.lstrip().startswith("<") else policy
                     elif rules.status in {404, 410}:
                         self.robots[host] = ""
                     else:
                         self.robots[host] = None
                 if self.robots[host] is None:
-                    raise SourceError("Unable to establish robots.txt permission.")
+                    raise RobotsRejected("Unable to establish robots.txt permission.")
             allowed, delay = parse_robots(self.robots[host], (parts.path or "/") + ("?" + parts.query if parts.query else ""))
             if not allowed or delay > 60:
-                raise SourceError("Endpoint excluded by robots.txt policy.")
+                raise RobotsRejected("Endpoint excluded by robots.txt policy.")
             cached = self.cache.get(url)
             headers = {}
             if cached:
@@ -232,7 +306,7 @@ class HTTP:
             response = await self._request(url, headers, delay)
             if response.status == 304 and cached:
                 return cached
-            if response.status in {301, 302, 303, 307, 308} and "location" in response.headers:
+            if response.status in REDIRECTS and "location" in response.headers:
                 url = urljoin(url, response.headers["location"])
                 continue
             if response.status != 200:
@@ -247,4 +321,4 @@ class HTTP:
         try:
             return json.loads(response.body)
         except (ValueError, UnicodeError):
-            raise SourceError("Public endpoint returned malformed JSON.") from None
+            raise ResponseParseError("Public endpoint returned malformed JSON.") from None

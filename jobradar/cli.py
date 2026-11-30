@@ -27,7 +27,7 @@ COMMANDS = {
     "run": "Run scheduled discovery, scans, and notifications.",
     "test-telegram": "Send a Telegram test notification.",
     "verify-jobs": "Verify the status of previously detected jobs.",
-    "probe-sources": "Verify live access to at least one official job board.",
+    "probe-sources": "Validate official job boards and report request diagnostics.",
     "probe-india": "Verify the public India discovery sources.",
     "watch": "Continuously poll from a local terminal.",
 }
@@ -167,23 +167,52 @@ async def watch(store, config, credentials, sender):
 
 
 async def probe(settings):
+    from jobradar.adapters import board
     from jobradar.discovery import SEEDS, company_candidate, resolve
-    from jobradar.http import HTTP, SourceError
+    from jobradar.http import HTTP, SourceError, diagnostic_url
 
+    # Diagnostic boards are separate from the production bootstrap registry.
+    boards = (*SEEDS,
+              ("Zoox", "https://zoox.com", "https://jobs.lever.co/zoox", "technology"),
+              ("SmartRecruiters", "https://www.smartrecruiters.com",
+               "https://careers.smartrecruiters.com/smartrecruiters", "technology"))
     polling = settings.polling
-    http = HTTP(polling.concurrency, polling.request_timeout_seconds, polling.per_domain_interval_seconds)
-    success = False
+    failures = total_jobs = 0
     now = datetime.now(UTC)
-    for name, website, career, category in SEEDS:
-        company = company_candidate(name, website, "Bootstrap", now, career, category)
+
+    for name, website, career, category in boards:
+        platform, endpoint = board(career)
+        context = {"company": name, "ats": platform}
+        last_attempt = {}
+
+        def observe(attempt):
+            last_attempt.update(attempt)
+            print(json.dumps(context | attempt), flush=True)
+
+        http = HTTP(polling.concurrency, polling.request_timeout_seconds, polling.per_domain_interval_seconds,
+                    budget=polling.request_budget, deadline=polling.execution_deadline_seconds,
+                    observe=observe)
+        company = company_candidate(name, website, "Probe", now, career, category)
         try:
-            validated, jobs = await resolve(company, http, now)
-        except (SourceError, ValueError, TypeError, AttributeError, KeyError):
-            print(f"{name}: public board check failed.", file=sys.stderr)
-            continue
-        print(f"{name}: {len(jobs)} official listings via {validated.ats_platform}.")
-        success |= bool(jobs)
-    return 0 if success else 1
+            _, jobs = await resolve(company, http, now)
+        except (SourceError, ValueError, TypeError, AttributeError, KeyError, IndexError, RecursionError) as error:
+            failures += 1
+            count = None
+            result = {
+                "outcome": "failed", "exception_type": type(error).__name__,
+                "message": str(error) if isinstance(error, SourceError) else "Unexpected job board response schema.",
+            }
+        else:
+            count = len(jobs)
+            total_jobs += count
+            result = {"outcome": "ok" if count else "empty", "exception_type": None, "message": None}
+        print(json.dumps(context | result | {
+            "event": "board_probe", "url": diagnostic_url(endpoint), "jobs_retrieved": count,
+            "last_request_url": last_attempt.get("url"),
+            "last_request_stage": last_attempt.get("stage"),
+            "http_status": last_attempt.get("http_status"),
+        }), flush=True)
+    return 1 if failures or not total_jobs else 0
 
 
 async def probe_india(settings):
