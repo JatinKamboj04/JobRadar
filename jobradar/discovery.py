@@ -227,10 +227,12 @@ async def resolve(company, http, now):
                 last_error = error
                 continue
             return replace(resolved, monitoring_status="active"), jobs
-    if unsupported:
+    if last_error:
+        error = last_error
+    elif unsupported:
         error = UnsupportedPlatform(unsupported)
     else:
-        error = last_error or CareerEvidenceUnavailable("No supported career endpoint was validated from observed links.")
+        error = CareerEvidenceUnavailable("No supported career endpoint was validated from observed links.")
     if not hasattr(error, "resolution_candidate"):
         error.resolution_candidate = replace(
             company, company_type=category, classification_confidence=company.classification_confidence

@@ -27,7 +27,14 @@ INDIA_ENGINEERING_PATTERNS = {
     "Pune": re.compile(r"\b(?:pune|hinjawadi|hinjewadi|pimpri[- ]chinchwad)\b", re.I),
     "Bengaluru": re.compile(r"\b(?:bengaluru|bangalore)\b", re.I),
 }
+PARTIAL_PLATFORMS = {"jsonld", "teamtailor", "employer_feed", "personio"}
+
 OFFICIAL_PLATFORMS = {"greenhouse", "lever", "ashby", "smartrecruiters", "recruitee", "workable", "teamtailor", "jsonld", "personio", "employer_feed"}
+
+
+def supported_career(company):
+    url = optional_url(company.career_page)
+    return board(url) if url else None
 
 
 def timestamp(value):
@@ -151,7 +158,12 @@ class Registry:
                                    career_page=candidate.career_page if unresolved else previous.career_page,
                                    next_scan_at=None if unresolved else previous.next_scan_at)
                 self.save(previous)
-                return previous
+            if (candidate.discovery_source == "India verified bootstrap"
+                    and previous.monitoring_status in {"unresolved", "unsupported"}
+                    and supported_career(candidate) and not supported_career(previous)):
+                previous = replace(previous, career_page=candidate.career_page, ats_platform=candidate.ats_platform,
+                                   monitoring_status="unresolved", next_scan_at=None)
+                self.save(previous)
             if previous.monitoring_status == "unresolved" and (
                 not previous.official_website and host or not previous.career_page and candidate.career_page
             ):
@@ -432,6 +444,7 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
                         budget=polling.request_budget, deadline=polling.execution_deadline_seconds,
                         response_mib=polling.response_mib, ats_response_mib=polling.ats_response_mib)
     registry = Registry(store.rows[COMPANIES])
+    curated_ids = set()
     opportunities = Opportunities(store)
     markers = {row.get("Key"): row.get("JSON Value") for _, row in store.rows[CONFIG]}
     for company in list(registry.companies.values()):
@@ -461,6 +474,7 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
     policy_blocked = 0
     detail_budget = polling.greenhouse_detail_budget
     partial_scans = 0
+    partial_scan_reasons = Counter()
     delivered = failed_count = 0
     if not dry_run and sender and settings.notifications.enabled:
         delivered, failed_count = drain(store, sender)
@@ -505,12 +519,15 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
         provider_failure[platform or "unresolved"] += 1
         errors += 1
         count = company.consecutive_failures + 1
-        blocked = isinstance(error, RobotsRejected)
+        blocked = isinstance(error, (RobotsRejected, RobotsUnavailable))
         policy_blocked += blocked
         next_delay = 1440 if isinstance(error, (RobotsRejected, RobotsUnavailable, UnsupportedPlatform)) else min(1440, minutes * 2 ** min(count, 8))
         label = f"Policy blocked · {error}" if blocked else str(error)
         registry.save(replace(company, ats_platform=platform, consecutive_failures=count, last_error=label,
-                              next_scan_at=now + timedelta(minutes=next_delay)))
+                              monitoring_status="unsupported" if isinstance(error, UnsupportedPlatform)
+                              else company.monitoring_status,
+                              next_scan_at=None if isinstance(error, UnsupportedPlatform)
+                              else now + timedelta(minutes=next_delay)))
         if stage == "resolution":
             resolution_failures.append({"company_id": company.company_id,
                                         "company": sanitized_label(company.name),
@@ -539,35 +556,52 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
         cursor = company.detail_cursor
         board_budget = min(8, detail_budget)
         if company.ats_platform == "greenhouse":
-            jobs = sorted(jobs, key=lambda job: ((job.ats_job_id or "") <= cursor, job.ats_job_id or ""))
+            def detail_priority(job):
+                preliminary = enrich(job)
+                reasons = exclusions(preliminary, company, settings.profile, preliminary=True)
+                local = any(pattern.search(job.location or "") for city, pattern in INDIA_ENGINEERING_PATTERNS.items()
+                            if city in settings.profile.cities)
+                rank = 0 if not reasons and (local or preliminary.remote_eligibility.value in {
+                    "india", "apac_india", "worldwide",
+                }) else 1
+                return rank, (job.ats_job_id or "") <= cursor, job.ats_job_id or ""
+
+            jobs = sorted(jobs, key=detail_priority)
         for job in jobs:
             if company.ats_platform == "greenhouse" and job.ats_platform == "greenhouse" and not job.description:
+                preliminary = enrich(job)
                 known = opportunities.index.get("id:" + job.job_id, set())
                 state = opportunities.state.get(next(iter(known), ""), (None, {}))[1]
                 if (state.get("Description") and job.source_updated_at
                         and state.get("Source Updated") == format_timestamp(job.source_updated_at)):
                     job = replace(job, description=state["Description"])
-                elif job.official_apply_url and all(
-                    reason == "Outside preferred cities" and job.work_mode.value == "unknown"
-                    for reason in exclusions(enrich(job), company, settings.profile, preliminary=True)
-                ):
+                elif (job.official_apply_url and all(
+                    reason == "Outside preferred cities" and preliminary.work_mode.value == "unknown"
+                    for reason in exclusions(preliminary, company, settings.profile, preliminary=True)
+                ) and (known or freshness(job, now, settings.freshness) != Freshness.OLD)):
+                    publication_availability["detail_candidates"] += 1
                     if board_budget <= 0:
                         deferred += 1
                         publication_availability["detail_deferred"] += 1
+                        partial_scan_reasons["greenhouse_detail_limit"] += 1
                         complete = False
                         continue
                     detail_budget -= 1
                     board_budget -= 1
-                    cursor = job.ats_job_id or cursor
                     try:
                         job = await greenhouse_detail(job, company, http, now)
+                        cursor = job.ats_job_id or cursor
+                        publication_availability["detail_retrieved"] += 1
                     except BudgetExceeded:
                         deferred += 1
                         publication_availability["detail_deferred"] += 1
+                        partial_scan_reasons["greenhouse_http_budget"] += 1
                         complete = False
                         continue
                     except SourceError as error:
                         errors += 1
+                        cursor = job.ats_job_id or cursor
+                        partial_scan_reasons["greenhouse_detail_failed"] += 1
                         publication_availability["detail_failed"] += 1
                         stage_errors[f"greenhouse_detail:{type(error).__name__}"] += 1
                         complete = False
@@ -650,8 +684,10 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
                 continue
             provider_success[company.ats_platform or "unknown"] += 1
             complete, cursor = await record(jobs, company)
-            partial_scans += not complete or company.ats_platform in {"jsonld", "teamtailor", "employer_feed", "personio"}
-            verify = (complete and check_closure and company.ats_platform not in {"jsonld", "teamtailor", "employer_feed", "personio"}
+            if company.ats_platform in PARTIAL_PLATFORMS:
+                partial_scan_reasons["non_authoritative_inventory"] += 1
+            partial_scans += not complete or company.ats_platform in PARTIAL_PLATFORMS
+            verify = (complete and check_closure and company.ats_platform not in PARTIAL_PLATFORMS
                       and (company.last_closure_at is None or company.last_closure_at <= closure_cutoff))
             registry.save(replace(registry.companies[company.company_id], last_scanned_at=now, active_jobs=len(jobs), detail_cursor=cursor,
                                   last_closure_at=now if verify else company.last_closure_at,
@@ -688,7 +724,7 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
         before = len(registry.companies)
         seeded = list(india_bootstrap(now))
         for company in seeded:
-            registry.register(company)
+            curated_ids.add(registry.register(company).company_id)
         source_metrics["india_bootstrap"] = {"leads": len(seeded), "new_companies": len(registry.companies) - before}
 
     if discovery_due:
@@ -762,8 +798,19 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
                                format_timestamp(now + timedelta(minutes=polling.company_minutes))))
 
     if command in {"discover", "run", "bootstrap"}:
+        for company in list(registry.companies.values()):
+            if company.monitoring_status not in {"unresolved", "unsupported"}:
+                continue
+            direct = supported_career(company)
+            if company.monitoring_status == "unsupported" and direct:
+                registry.save(replace(company, monitoring_status="unresolved", next_scan_at=None))
+            elif (company.monitoring_status == "unresolved" and not direct
+                  and company.ats_platform not in {*OFFICIAL_PLATFORMS, None}
+                  and (company.last_error or "").startswith("Observed ATS has no validated public adapter")):
+                registry.save(replace(company, monitoring_status="unsupported", next_scan_at=None))
         due_companies = [company for company in due_list("unresolved", len(registry.companies))
-                         if company.official_website or company.career_page]
+                         if (company.official_website or company.career_page)
+                         and (command != "bootstrap" or company.company_id in curated_ids)]
         limit = polling.bootstrap_company_budget if command == "bootstrap" else polling.company_budget
         remaining = getattr(http, "remaining", None)
         if remaining is not None:
@@ -787,7 +834,9 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
                     resolution_metrics["budget_deferred"] += 1
                     registry.save(replace(company, last_resolution_at=now))
                 else:
-                    resolution_metrics["policy_blocked" if isinstance(error, RobotsRejected) else "failed"] += 1
+                    outcome = ("unsupported" if isinstance(error, UnsupportedPlatform) else "policy_blocked"
+                               if isinstance(error, (RobotsRejected, RobotsUnavailable)) else "failed")
+                    resolution_metrics[outcome] += 1
                 failed(company, error, polling.company_minutes, "resolution")
                 continue
             resolved, jobs = response
@@ -806,13 +855,18 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
                 jobs_by_employer[sanitized_label(resolved.name)] += len(jobs)
                 jobs_by_ats.update(job.ats_platform or "unknown" for job in jobs)
                 provider_success[resolved.ats_platform or "unknown"] += 1
+                if resolved.ats_platform in PARTIAL_PLATFORMS:
+                    partial_scans += 1
+                    partial_scan_reasons["non_authoritative_inventory"] += 1
 
     if command == "run":
         for company, jobs in discovered_batches:
             scanned += 1
             provider_success[company.ats_platform or "unknown"] += 1
             complete, cursor = await record(jobs, company)
-            partial_scans += not complete or company.ats_platform in {"jsonld", "teamtailor", "employer_feed", "personio"}
+            if company.ats_platform in PARTIAL_PLATFORMS:
+                partial_scan_reasons["non_authoritative_inventory"] += 1
+            partial_scans += not complete or company.ats_platform in PARTIAL_PLATFORMS
             registry.save(replace(registry.companies[company.company_id], detail_cursor=cursor))
 
     if command == "run":
@@ -863,6 +917,16 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
             stage_errors["notification"] += new_failed
     coverage = coverage_report(registry, now)
     new_companies = [company for key, company in registry.companies.items() if key not in registry.original]
+    curated = [registry.companies[company_id] for company_id in curated_ids]
+    coverage["curated_resolution_due"] = sum(
+        company.monitoring_status == "unresolved" and (company.official_website or company.career_page)
+        and (company.next_scan_at is None or company.next_scan_at <= now)
+        for company in curated
+    )
+    coverage["curated_status"] = dict(Counter(
+        "policy_blocked" if (company.last_error or "").startswith("Policy blocked ·")
+        else company.monitoring_status for company in curated
+    ))
     coverage["relevant_employers_discovered"] = sum(employer_rank(company) < 6 for company in new_companies)
     coverage.update({
         "resolution": dict(resolution_metrics), "discovery_sources": source_metrics,
@@ -879,6 +943,7 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
         "matching_before_freshness": matches_before_freshness,
         "successful_scans": sum(provider_success.values()), "deferred": deferred,
         "policy_blocked_this_run": policy_blocked, "partial_scans": partial_scans,
+        "partial_scan_reasons": dict(partial_scan_reasons),
         "ats_succeeded": dict(provider_success), "ats_failed": dict(provider_failure),
         "excluded_by_age": opportunities.age_exclusions, "unknown_dates": opportunities.unknown_dates,
         "exclusions": opportunities.exclusion_counts,
@@ -908,6 +973,8 @@ def coverage_report(registry, now):
     active = [company for company in companies if company.monitoring_status == "active"]
     return {
         "registered": len(companies), "active": len(active),
+        "active_verified_indian": sum(bool(company.india_engineering_locations) for company in active),
+        "active_without_verified_indian_presence": sum(not company.india_engineering_locations for company in active),
         "verified_indian_engineering_presence": sum(bool(company.india_engineering_locations) for company in companies),
         "resolved_ats_endpoints": sum(company.ats_endpoint is not None for company in active),
         "awaiting_first_resolution": sum(company.monitoring_status == "unresolved"
@@ -921,11 +988,11 @@ def coverage_report(registry, now):
                                   and (company.next_scan_at is None or company.next_scan_at <= now)
                                   for company in companies),
         "due": sum(company.next_scan_at is None or company.next_scan_at <= now for company in active),
-        "unsupported": sum(company.monitoring_status == "unresolved" and company.ats_platform
-                           not in {*OFFICIAL_PLATFORMS, None} for company in companies),
+        "unsupported": sum(company.monitoring_status == "unsupported" for company in companies),
         "policy_blocked_registered": sum((company.last_error or "").startswith("Policy blocked ·")
                                          for company in companies),
-        "unresolved": sum(company.monitoring_status == "unresolved" for company in companies),
+        "unresolved": sum(company.monitoring_status == "unresolved"
+                          and not (company.last_error or "").startswith("Policy blocked ·") for company in companies),
         "geography": dict(Counter(company.geography for company in companies)),
         "company_type": dict(Counter(company.company_type or "Unknown" for company in companies)),
         "ats": dict(Counter(company.ats_platform or "Unknown" for company in companies)),
@@ -948,6 +1015,7 @@ def resolution_batch(companies, budget):
 
     def choose(candidates, capacity):
         ordered = sorted(candidates, key=lambda company: (
+            not bool(company.india_engineering_locations), not bool(supported_career(company)),
             employer_rank(company), company.last_resolution_at or oldest,
             -company.discovery_confidence, company.added_at or oldest, company.company_id,
         ))

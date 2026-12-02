@@ -342,6 +342,10 @@ class HTTP:
                         raise
                 else:
                     self.report(url, stage=stage, status=response.status)
+                    if response.headers.get("cf-mitigated", "").lower() == "challenge":
+                        if stage == "robots":
+                            return response
+                        raise HTTPStatusError(response.status, "Cloudflare challenge blocked the public endpoint.")
                     if host == "query.wikidata.org" and response.status == 429:
                         self.throttled_hosts.add(host)
                         raise HTTPStatusError(429, "Wikidata rate limited this execution.")

@@ -22,7 +22,7 @@ from jobradar.telegram import TelegramError, send
 
 COMMANDS = {
     "init": "Initialize the Google Sheets schema.",
-    "bootstrap": "Import India employer evidence and resolve one resumable backlog batch.",
+    "bootstrap": "Import curated India employer evidence and activate resumable batches.",
     "discover": "Discover companies independently of job monitoring.",
     "lead-scan": "Validate official vacancy links from a local CSV or saved alert.",
     "scan": "Scan companies for vacancies.",
@@ -30,6 +30,7 @@ COMMANDS = {
     "test-telegram": "Send a Telegram test notification.",
     "verify-jobs": "Verify the status of previously detected jobs.",
     "probe-sources": "Validate official job boards and report request diagnostics.",
+    "probe-workday": "Check robots policy for registered Workday tenants.",
     "probe-india": "Verify the public India discovery sources.",
     "watch": "Continuously poll from a local terminal.",
 }
@@ -47,9 +48,19 @@ def main(argv: list[str] | None = None) -> int:
         command = commands.add_parser(name, help=help_text)
         if name in {"run", "bootstrap", "scan", "lead-scan"}:
             command.add_argument("--dry-run", action="store_true", help="Disable Sheets writes and Telegram sends.")
+        if name == "bootstrap":
+            command.add_argument("--batches", type=int, default=1, help="Maximum activation batches (1–24).")
+        if name == "probe-workday":
+            command.add_argument("--production", action="store_true", help="Read the actual Sheets employer registry.")
+            command.add_argument("--offset", type=int, default=0)
+            command.add_argument("--limit", type=int, default=15)
         if name == "lead-scan":
             command.add_argument("file", type=Path)
     args = parser.parse_args(argv)
+    if args.command == "bootstrap" and (
+        not 1 <= args.batches <= 24 or args.dry_run and args.batches != 1
+    ):
+        parser.error("Bootstrap supports 1–24 persisted batches or one dry-run batch.")
 
     if args.command == "benchmark":
         from jobradar.benchmark import report
@@ -70,6 +81,24 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "probe-sources":
         return asyncio.run(probe(settings))
+    if args.command == "probe-workday":
+        from jobradar.workday import probe_workday, production_boards
+
+        if args.offset < 0 or not 1 <= args.limit <= 20:
+            parser.error("Workday probing requires a nonnegative offset and a limit between 1 and 20.")
+        boards = None
+        if args.production:
+            credentials = Credentials.from_environment(os.environ)
+            issues = credentials.issues(notifications_enabled=False)
+            if issues:
+                print("\n".join(issues), file=sys.stderr)
+                return 1
+            try:
+                boards = production_boards(Sheets.connect(credentials))
+            except (SheetsError, ImportError) as error:
+                print(str(error) if isinstance(error, SheetsError) else "Install JobRadar dependencies.", file=sys.stderr)
+                return 1
+        return asyncio.run(probe_workday(settings, boards, args.offset, args.limit))
     if args.command == "probe-india":
         return asyncio.run(probe_india(settings))
     credentials = Credentials.from_environment(os.environ)
@@ -159,6 +188,8 @@ def operate(args, credentials, sender, dry_run):
         issues = credentials.issues(notifications_enabled=True, sheets_enabled=False)
         if issues:
             raise ConfigurationError(" ".join(issues))
+    if args.command == "bootstrap":
+        return asyncio.run(activate_curated(store, settings, credentials.sheet_id, args.batches, dry_run))
     lead_urls = None
     if args.command == "lead-scan":
         from jobradar.leads import read_leads
@@ -169,10 +200,35 @@ def operate(args, credentials, sender, dry_run):
             print("Unable to load lead file. Use a local .eml or CSV with an official_url column.", file=sys.stderr)
             return 2
     summary = asyncio.run(execute(store, settings, args.command, credentials.sheet_id,
-                                  sender=None if args.command == "bootstrap" else sender, dry_run=dry_run,
+                                  sender=sender, dry_run=dry_run,
                                   lead_urls=lead_urls))
     print(json.dumps(summary, ensure_ascii=False))
     return 1 if summary["Notification Status"].split(", ")[-1] != "0 failed" else 0
+
+
+async def activate_curated(store, settings, sheet_id, batches, dry_run):
+    from jobradar.pipeline import Registry, coverage_report
+    from jobradar.sheets import COMPANIES
+
+    before = coverage_report(Registry(store.rows[COMPANIES]), datetime.now(UTC))
+    for iteration in range(batches):
+        if iteration:
+            store.load()
+        summary = await execute(store, settings, "bootstrap", sheet_id, dry_run=dry_run)
+        print(json.dumps(summary, ensure_ascii=False), flush=True)
+        coverage = json.loads(summary["Coverage Metrics"])
+        if not coverage["curated_resolution_due"] or not coverage["resolution"]["selected"]:
+            break
+    print(json.dumps({
+        "event": "curated_activation_summary", "batches": iteration + 1, "dry_run": dry_run,
+        "curated_due_remaining": coverage["curated_resolution_due"],
+        "active_before": before["active"], "active_after": coverage["active"],
+        "active_verified_indian_before": before["active_verified_indian"],
+        "active_verified_indian_after": coverage["active_verified_indian"],
+        "unsupported": coverage["unsupported"], "unresolved": coverage["unresolved"],
+        "policy_blocked": coverage["policy_blocked_registered"],
+    }), flush=True)
+    return 0
 
 
 async def watch(store, config, credentials, sender):
