@@ -9,7 +9,7 @@ from io import StringIO
 import re
 from urllib.parse import urlsplit
 
-from jobradar.adapters import Document, board, document_jobs, lever_fields, normalized, optional_url
+from jobradar.adapters import Document, board, document_jobs, lever_fields, normalized, optional_url, text
 from jobradar.http import ResponseParseError
 
 
@@ -68,7 +68,9 @@ def owner(url, companies):
             continue
         career = optional_url(company.career_page)
         website = optional_url(company.official_website)
-        if detected and career and board(career) == detected and company.ats_endpoint == detected[1]:
+        if detected and career and board(career) == detected and company.ats_endpoint in {
+            detected[1], detected[1] + "?content=true" if detected[0] == "greenhouse" else detected[1],
+        }:
             candidates.append(company)
         elif not detected and website and target.hostname == urlsplit(website).hostname:
             candidates.append(company)
@@ -81,6 +83,27 @@ def owner(url, companies):
 
 async def fetch_lead(company, http, now, url):
     target = board(url)
+    if target and target[0] == "greenhouse" and company.ats_platform == "greenhouse":
+        path = urlsplit(url).path.strip("/").split("/")
+        if len(path) != 3 or path[1] != "jobs" or not re.fullmatch(r"[0-9]+", path[2]):
+            raise ResponseParseError("Alert does not identify a specific Greenhouse posting.")
+        job_id = path[2]
+        result = await http.json(f"{target[1]}/{job_id}")
+        if not isinstance(result, dict) or str(result.get("id")) != job_id or not isinstance(result.get("content"), str):
+            raise ResponseParseError("Unexpected Greenhouse alert detail identity.")
+        location = result.get("location")
+        apply = optional_url(result.get("absolute_url"))
+        if apply:
+            host = urlsplit(apply).hostname
+            employer = urlsplit(company.official_website).hostname
+            if board(apply) != target and not (employer and (
+                host.removeprefix("www.") == employer.removeprefix("www.")
+                or host.endswith("." + employer.removeprefix("www."))
+            )):
+                apply = None
+        return [normalized(company, now, job_id, result.get("title"), result["content"],
+                           text(location.get("name")) if isinstance(location, dict) else None,
+                           url, apply or url, result.get("first_published"), result.get("updated_at"))]
     if target and target == ("lever", company.ats_endpoint):
         path = urlsplit(url).path.strip("/").split("/")
         job_id = path[1] if len(path) >= 2 else ""

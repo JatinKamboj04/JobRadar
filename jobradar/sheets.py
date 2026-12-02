@@ -11,6 +11,8 @@ CONFIG = "Configuration"
 LOGS = "Execution Logs"
 QUEUE = "Notification Queue"
 STATE = "Monitoring State"
+EMAIL_STATE = "Gmail Checkpoints"
+EMAIL_LEADS = "Email Alert Leads"
 
 HEADERS = {
     JOBS: "Job ID|Company|Job Title|Location|Work Mode|Remote Eligibility|Experience Required|Job Posted Date|Job First Detected|Job Added Date|Company Added Date|Match Score|Priority|Matching Skills|Missing Skills|Match Explanation|Official Apply Link|Source URL|ATS Platform|Job Status|Last Verified|Application Status|Applied Date|Referral Status|Notes|Freshness",
@@ -18,6 +20,8 @@ HEADERS = {
     CONFIG: "Key|JSON Value",
     LOGS: "Execution ID|Started|Finished|Duration Seconds|Companies Discovered|Companies Scanned|Jobs Fetched|Eligible Jobs|New Jobs|Duplicates|Errors|Notification Status|Coverage Metrics",
     QUEUE: "Batch ID|Job IDs|Created|Status|Attempts|Last Attempt|Telegram Message ID|Message",
+    EMAIL_STATE: "Message Key|Status|Attempts|Last Processed",
+    EMAIL_LEADS: "Lead Key|Provider|Alert URL|Status|Title|Company|Location|Experience|Reported Date|First Detected",
     STATE: "Job ID|Company ID|Identity Keys|Successful Misses|Description|Employment Type|Source Updated|Minimum Experience|Maximum Experience",
 }
 HEADERS = {name: labels.split("|") for name, labels in HEADERS.items()}
@@ -29,7 +33,7 @@ class SheetsError(RuntimeError):
     """A storage failure with a safe diagnostic."""
 
 
-LINK_COLUMNS = {"Official Apply Link", "Source URL"}
+LINK_COLUMNS = {"Official Apply Link", "Source URL", "Alert URL"}
 
 
 def cell(value, clickable=False):

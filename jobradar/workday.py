@@ -30,6 +30,8 @@ def tenant_site(url):
         tenant, site = segments[1:3]
     else:
         return None
+    if site.casefold() in {"job", "login", "apply", "candidatehome", "wday"}:
+        return None
     if not all(re.fullmatch(r"[\w-]+", value, re.ASCII) for value in (tenant, site)):
         return None
     return host, region, tenant, site
@@ -132,3 +134,29 @@ async def probe_workday(settings, boards=None, offset=0, limit=15, http=None):
                       "next_offset": resume if resume < len(boards) else None,
                       "inventory_support": "permission_unverified"}), flush=True)
     return 0 if processed == len(batch) else 1
+
+
+def alert_vacancies(urls, companies):
+    """Identify direct requisition links in user-supplied alerts without network access."""
+    owners = {}
+    for company in companies:
+        identity = tenant_site(company.career_page)
+        if identity and company.monitoring_status != "excluded":
+            owners.setdefault(identity, set()).add(company.name)
+    results = {}
+    for url in urls:
+        identity = tenant_site(url)
+        employers = owners.get(identity, set())
+        if len(employers) != 1:
+            continue
+        parts = urlsplit(url)
+        prefix, marker, posting = parts.path.partition("/job/")
+        posting = posting.rstrip("/")
+        if not marker or not posting or posting.endswith("/apply"):
+            continue
+        results.setdefault((identity, posting), {
+            "company": next(iter(employers)),
+            "official_url": parts._replace(path=f"{prefix}/job/{posting}", query="", fragment="").geturl(),
+            "availability": "unverified", "publication_date": None,
+        })
+    return list(results.values())

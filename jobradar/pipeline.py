@@ -19,7 +19,7 @@ from jobradar.http import BudgetExceeded, HTTP, RobotsRejected, RobotsUnavailabl
 from jobradar.india import CITIES, INDIA_TECH, appsutra_employers, city_employers, elevation_employers
 from jobradar.matching import ROLE, enrich, exclusions, score
 from jobradar.models import Company, format_timestamp
-from jobradar.sheets import COMPANIES, CONFIG, JOBS, LOGS, QUEUE, STATE
+from jobradar.sheets import COMPANIES, CONFIG, EMAIL_LEADS, EMAIL_STATE, JOBS, LOGS, QUEUE, STATE
 from jobradar.telegram import drain, message_for
 
 LOG = logging.getLogger("jobradar")
@@ -160,9 +160,25 @@ class Registry:
                 self.save(previous)
             if (candidate.discovery_source == "India verified bootstrap"
                     and previous.monitoring_status in {"unresolved", "unsupported"}
+                    and previous.ats_platform == "workday"
+                    and host and host == domain(previous.official_website)):
+                from jobradar.workday import tenant_site
+
+                if not tenant_site(previous.career_page):
+                    if candidate.ats_platform == "workday" and tenant_site(candidate.career_page):
+                        previous = replace(previous, career_page=candidate.career_page,
+                                           discovery_evidence=candidate.discovery_evidence or previous.discovery_evidence)
+                        self.save(previous)
+                    elif host == "baxter.com" and domain(candidate.career_page) == "jobs.baxter.com":
+                        previous = replace(previous, career_page=candidate.career_page, ats_platform=None,
+                                           ats_endpoint=None, next_scan_at=None, monitoring_status="unresolved",
+                                           discovery_evidence=candidate.discovery_evidence or previous.discovery_evidence)
+                        self.save(previous)
+            if (candidate.discovery_source == "India verified bootstrap"
+                    and previous.monitoring_status in {"unresolved", "unsupported"}
                     and supported_career(candidate) and not supported_career(previous)):
                 previous = replace(previous, career_page=candidate.career_page, ats_platform=candidate.ats_platform,
-                                   monitoring_status="unresolved", next_scan_at=None)
+                                   monitoring_status="unresolved", next_scan_at=None, last_resolution_at=None)
                 self.save(previous)
             if previous.monitoring_status == "unresolved" and (
                 not previous.official_website and host or not previous.career_page and candidate.career_page
@@ -437,7 +453,7 @@ def _retention(store, now, days):
             for start, end in reversed(expired)]
 
 
-async def execute(store, settings, command, sheet_id, sender=None, dry_run=False, http=None, now=None, lead_urls=None):
+async def execute(store, settings, command, sheet_id, sender=None, dry_run=False, http=None, now=None, lead_urls=None, gmail_batch=None):
     now = now or datetime.now(UTC)
     polling = settings.polling
     http = http or HTTP(polling.concurrency, polling.request_timeout_seconds, polling.per_domain_interval_seconds,
@@ -445,6 +461,7 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
                         response_mib=polling.response_mib, ats_response_mib=polling.ats_response_mib)
     registry = Registry(store.rows[COMPANIES])
     curated_ids = set()
+    supported_curated_pending = 0
     opportunities = Opportunities(store)
     markers = {row.get("Key"): row.get("JSON Value") for _, row in store.rows[CONFIG]}
     for company in list(registry.companies.values()):
@@ -720,14 +737,97 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
             lead_metrics["verified_vacancies"] += len(jobs)
             await record(jobs, company)
 
+    if command == "gmail-scan":
+        from jobradar.gmail import provider_for
+        from jobradar.http import DNSFailure, HTTPStatusError, RequestTimeout
+        from jobradar.leads import fetch_lead, owner
+
+        messages, mail_stats = gmail_batch
+        lead_metrics.update(mail_stats)
+        checkpoints = {row["Message Key"]: (index, row) for index, row in store.rows[EMAIL_STATE]
+                       if row.get("Message Key")}
+        prior_leads = {row["Lead Key"]: (index, row) for index, row in store.rows[EMAIL_LEADS] if row.get("Lead Key")}
+        discovered_leads = {}
+        new_checkpoints = []
+        verified_links = set()
+        for mail in messages:
+            entry = checkpoints.get(mail.key)
+            attempts = int(entry[1].get("Attempts") or 0) + 1 if entry else 1
+            retry = False
+            budget_deferred = False
+            for alert in mail.alerts:
+                key = identifier("gmail-lead", alert.provider, alert.url)
+                lead_metrics["submitted"] += 1
+                lead_metrics["alerts_without_reported_date"] += not bool(alert.reported_date)
+                if alert.url in verified_links or prior_leads.get(key, (None, {}))[1].get("Status") == "Verified":
+                    lead_metrics["duplicate_alert_links"] += 1
+                    status = "Verified"
+                else:
+                    provider = provider_for(urlsplit(alert.url).hostname)
+                    company = owner(alert.url, registry.companies.values()) if provider == "Employer or other alert" else None
+                    status = "Unresolved"
+                    if company:
+                        try:
+                            jobs = await fetch_lead(company, http, now, alert.url)
+                        except BudgetExceeded:
+                            budget_deferred = True
+                        except (DNSFailure, RequestTimeout):
+                            retry = attempts < 3 or retry
+                        except HTTPStatusError as error:
+                            retry = (attempts < 3 and (error.status in {408, 429} or error.status >= 500)) or retry
+                        except SourceError as error:
+                            stage_errors[f"gmail_lead:{type(error).__name__}"] += 1
+                        else:
+                            await record(jobs, company)
+                            verified_links.add(alert.url)
+                            lead_metrics["verified_vacancies"] += len(jobs)
+                            status = "Verified"
+                if status == "Unresolved":
+                    lead_metrics["unresolved_links"] += 1
+                if discovered_leads.get(key, {}).get("Status") == "Verified":
+                    continue
+                discovered_leads[key] = {
+                    "Lead Key": key, "Provider": alert.provider, "Alert URL": alert.url, "Status": status,
+                    "Title": sanitized_label(alert.title), "Company": sanitized_label(alert.company),
+                    "Location": sanitized_label(alert.location), "Experience": sanitized_label(alert.experience),
+                    "Reported Date": (alert.reported_date if re.fullmatch(r"\d{4}-\d{2}-\d{2}", alert.reported_date or "")
+                                      else sanitized_label(alert.reported_date)), "First Detected": format_timestamp(now),
+                }
+            checkpoint = {
+                "Message Key": mail.key, "Status": "retry" if retry or budget_deferred else mail.outcome,
+                "Attempts": attempts - int(budget_deferred), "Last Processed": format_timestamp(now),
+            }
+            lead_metrics[checkpoint["Status"]] += 1
+            if entry:
+                updates.extend(store.update(EMAIL_STATE, entry[0], checkpoint))
+            else:
+                new_checkpoints.append(checkpoint)
+        new_leads = []
+        for key, row in discovered_leads.items():
+            if key in prior_leads:
+                index, previous = prior_leads[key]
+                if previous.get("Status") != "Verified" and row["Status"] == "Verified":
+                    updates.extend(store.update(EMAIL_LEADS, index, {"Status": "Verified"}))
+            else:
+                new_leads.append(row)
+        if new_leads:
+            updates.append(store.append(EMAIL_LEADS, new_leads))
+        if new_checkpoints:
+            updates.append(store.append(EMAIL_STATE, new_checkpoints))
+
     if command in {"run", "discover", "bootstrap"}:
         before = len(registry.companies)
         seeded = list(india_bootstrap(now))
         for company in seeded:
             curated_ids.add(registry.register(company).company_id)
         source_metrics["india_bootstrap"] = {"leads": len(seeded), "new_companies": len(registry.companies) - before}
+        supported_curated_pending = sum(
+            company.monitoring_status == "unresolved" and company.last_resolution_at is None
+            and company.company_type not in settings.profile.excluded_company_types and bool(supported_career(company))
+            for company in (registry.companies[key] for key in curated_ids)
+        )
 
-    if discovery_due:
+    if discovery_due and not supported_curated_pending:
         for name, website, career, category in SEEDS:
             registry.register(company_candidate(name, website, "Bootstrap", now, career, category, .9))
         sources = [(f"wikidata_{city_id}", city_employers, (city,)) for city, city_id in CITIES.items()]
@@ -810,7 +910,7 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
                 registry.save(replace(company, monitoring_status="unsupported", next_scan_at=None))
         due_companies = [company for company in due_list("unresolved", len(registry.companies))
                          if (company.official_website or company.career_page)
-                         and (command != "bootstrap" or company.company_id in curated_ids)]
+                         and (command != "bootstrap" and not supported_curated_pending or company.company_id in curated_ids)]
         limit = polling.bootstrap_company_budget if command == "bootstrap" else polling.company_budget
         remaining = getattr(http, "remaining", None)
         if remaining is not None:
@@ -832,7 +932,6 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
             if error:
                 if isinstance(error, BudgetExceeded):
                     resolution_metrics["budget_deferred"] += 1
-                    registry.save(replace(company, last_resolution_at=now))
                 else:
                     outcome = ("unsupported" if isinstance(error, UnsupportedPlatform) else "policy_blocked"
                                if isinstance(error, (RobotsRejected, RobotsUnavailable)) else "failed")
@@ -869,7 +968,7 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
             partial_scans += not complete or company.ats_platform in PARTIAL_PLATFORMS
             registry.save(replace(registry.companies[company.company_id], detail_cursor=cursor))
 
-    if command == "run":
+    if command == "run" and not supported_curated_pending:
         def find_company(name, link, provider):
             return registry.register(company_candidate(name, "", provider, now, career=link if link and board(link) else None, confidence=.4))
 
@@ -923,6 +1022,7 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
         and (company.next_scan_at is None or company.next_scan_at <= now)
         for company in curated
     )
+    coverage["supported_curated_pending_at_start"] = supported_curated_pending
     coverage["curated_status"] = dict(Counter(
         "policy_blocked" if (company.last_error or "").startswith("Policy blocked ·")
         else company.monitoring_status for company in curated
@@ -937,7 +1037,9 @@ async def execute(store, settings, command, sheet_id, sender=None, dry_run=False
         "jobs_fetched_by_ats": dict(jobs_by_ats), "jobs_fetched_by_employer": dict(jobs_by_employer),
         "publication_availability": dict(publication_availability), "freshness_rejections": age_examples,
         "matching_after_freshness": matches_after_freshness,
-        "active_scan_requests": scan_requests, "manual_leads": dict(lead_metrics),
+        "active_scan_requests": scan_requests,
+        "manual_leads": dict(lead_metrics) if command == "lead-scan" else {},
+        "gmail": dict(lead_metrics) if command == "gmail-scan" else {},
         "complete_scans": sum(provider_success.values()) - partial_scans,
         "errors_by_stage": {key: value for key, value in stage_errors.items() if value},
         "matching_before_freshness": matches_before_freshness,

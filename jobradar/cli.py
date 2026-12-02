@@ -14,9 +14,10 @@ from pathlib import Path
 from zoneinfo import ZoneInfoNotFoundError
 
 from jobradar.config import ConfigurationError, Credentials, load_settings
+from jobradar.gmail import Gmail, GmailError
 from jobradar.models import format_timestamp
 from jobradar.pipeline import configuration_rows, execute, stored_settings
-from jobradar.sheets import CONFIG, HEADERS, Sheets, SheetsError
+from jobradar.sheets import CONFIG, EMAIL_LEADS, EMAIL_STATE, HEADERS, Sheets, SheetsError
 from jobradar.telegram import TelegramError, send
 
 
@@ -24,12 +25,14 @@ COMMANDS = {
     "init": "Initialize the Google Sheets schema.",
     "bootstrap": "Import curated India employer evidence and activate resumable batches.",
     "discover": "Discover companies independently of job monitoring.",
+    "gmail-scan": "Process subscribed alerts from the dedicated Gmail label.",
     "lead-scan": "Validate official vacancy links from a local CSV or saved alert.",
     "scan": "Scan companies for vacancies.",
     "run": "Run scheduled discovery, scans, and notifications.",
     "test-telegram": "Send a Telegram test notification.",
     "verify-jobs": "Verify the status of previously detected jobs.",
     "probe-sources": "Validate official job boards and report request diagnostics.",
+    "workday-alert-links": "Extract direct vacancy links from a saved employer alert.",
     "probe-workday": "Check robots policy for registered Workday tenants.",
     "probe-india": "Verify the public India discovery sources.",
     "watch": "Continuously poll from a local terminal.",
@@ -46,21 +49,39 @@ def main(argv: list[str] | None = None) -> int:
     commands.add_parser("doctor", help="Validate local settings and credential presence.")
     for name, help_text in COMMANDS.items():
         command = commands.add_parser(name, help=help_text)
-        if name in {"run", "bootstrap", "scan", "lead-scan"}:
+        if name in {"run", "bootstrap", "scan", "lead-scan", "gmail-scan"}:
             command.add_argument("--dry-run", action="store_true", help="Disable Sheets writes and Telegram sends.")
+        if name == "gmail-scan":
+            command.add_argument("--limit", type=int, default=15, help="Maximum alert messages in one batch (1–30).")
         if name == "bootstrap":
             command.add_argument("--batches", type=int, default=1, help="Maximum activation batches (1–24).")
         if name == "probe-workday":
             command.add_argument("--production", action="store_true", help="Read the actual Sheets employer registry.")
             command.add_argument("--offset", type=int, default=0)
             command.add_argument("--limit", type=int, default=15)
-        if name == "lead-scan":
+        if name in {"lead-scan", "workday-alert-links"}:
             command.add_argument("file", type=Path)
     args = parser.parse_args(argv)
+    if args.command == "gmail-scan" and not 1 <= args.limit <= 30:
+        parser.error("Gmail scan limit must be between 1 and 30.")
     if args.command == "bootstrap" and (
         not 1 <= args.batches <= 24 or args.dry_run and args.batches != 1
     ):
         parser.error("Bootstrap supports 1–24 persisted batches or one dry-run batch.")
+
+    if args.command == "workday-alert-links":
+        from jobradar.bootstrap import india_bootstrap
+        from jobradar.leads import read_leads
+        from jobradar.workday import alert_vacancies
+
+        try:
+            urls = read_leads(args.file)
+        except (OSError, ValueError, LookupError, TypeError):
+            print("Unable to load saved alert or official-link CSV.", file=sys.stderr)
+            return 2
+        records = alert_vacancies(urls, india_bootstrap(datetime.now(UTC)))
+        print(json.dumps({"links_extracted": len(records), "vacancies_fetched": 0, "records": records}))
+        return 0
 
     if args.command == "benchmark":
         from jobradar.benchmark import report
@@ -139,7 +160,7 @@ def main(argv: list[str] | None = None) -> int:
         lock = nullcontext() if dry_run else local_writer(credentials.sheet_id)
         with lock:
             return operate(args, credentials, sender, dry_run)
-    except (ConfigurationError, SheetsError, TelegramError) as error:
+    except (ConfigurationError, GmailError, SheetsError, TelegramError) as error:
         print(error, file=sys.stderr)
         return 1
     except (ValueError, TypeError, KeyError):
@@ -178,8 +199,9 @@ def operate(args, credentials, sender, dry_run):
             store.batch([store.append(CONFIG, defaults)])
         print("Google Sheets schema and configuration initialized.")
         return 0
+    optional = {EMAIL_STATE, EMAIL_LEADS} if args.command != "gmail-scan" else set()
     if not dry_run and any(not set(labels) <= set(store.columns.get(name, []))
-                           for name, labels in HEADERS.items()):
+                           for name, labels in HEADERS.items() if name not in optional):
         raise SheetsError("Run init to create or migrate the JobRadar worksheets.")
     if args.command == "watch":
         return asyncio.run(watch(store, args.config, credentials, sender))
@@ -190,6 +212,11 @@ def operate(args, credentials, sender, dry_run):
             raise ConfigurationError(" ".join(issues))
     if args.command == "bootstrap":
         return asyncio.run(activate_curated(store, settings, credentials.sheet_id, args.batches, dry_run))
+    gmail_batch = None
+    if args.command == "gmail-scan":
+        completed = {row["Message Key"] for _, row in store.rows[EMAIL_STATE]
+                     if row.get("Message Key") and row.get("Status") != "retry"}
+        gmail_batch = Gmail.connect(os.environ).batch(completed, args.limit)
     lead_urls = None
     if args.command == "lead-scan":
         from jobradar.leads import read_leads
@@ -201,7 +228,7 @@ def operate(args, credentials, sender, dry_run):
             return 2
     summary = asyncio.run(execute(store, settings, args.command, credentials.sheet_id,
                                   sender=sender, dry_run=dry_run,
-                                  lead_urls=lead_urls))
+                                  lead_urls=lead_urls, gmail_batch=gmail_batch))
     print(json.dumps(summary, ensure_ascii=False))
     return 1 if summary["Notification Status"].split(", ")[-1] != "0 failed" else 0
 

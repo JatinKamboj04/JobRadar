@@ -1,0 +1,28 @@
+# Workday vacancy authorization and alternatives
+
+Production reported 67 Workday employers and checked 15 rows. Fourteen robots requests succeeded without explicit path restrictions, rate limits, or a challenge. One row contained an invalid or unsupported career URL. The diagnostic made zero vacancy requests. These results establish reachability of policy files for that batch. CXS feasibility and permission remain unresolved.
+
+## Policy findings
+
+Workday's online terms cover its main site, associated sites, pages that incorporate the terms, its Community, and Workday APIs as defined in the agreement. They restrict automated extraction on covered sites. The terms do not expressly name every customer career tenant. Workday's administrative documentation describes customer-branded external sites and customer-configured candidate terms. Candidate privacy and application terms address a different activity from automated vacancy retrieval. Where a customer tenant does not publish applicable extraction terms, the scope of Workday's general terms and permission to use CXS both remain unresolved. [Workday terms](https://www.workday.com/en-us/legal/site-terms.html) · [External career-site configuration](https://doc.workday.com/admin-guide/en-us/human-capital-management/recruiting/career-sites/san1394588983205.html)
+
+| Employer or surface reviewed | Automated vacancy access finding | Documented candidate or publisher channel |
+| --- | --- | --- |
+| Workday covered sites | Explicit extraction restriction where the Workday terms apply. No applicable public CXS grant identified. | Workday documents employer-configured third-party distribution. [Site terms](https://www.workday.com/en-us/legal/site-terms.html) · [Career sites](https://doc.workday.com/workday-education/en-us/course-manuals/recruiting-for-administrators/career-sites.html) |
+| NVIDIA | Employer candidate privacy policy provides no inventory grant. The alternate careers search has no verified document granting JobRadar automation. | [Candidate privacy](https://www.nvidia.com/en-us/about-nvidia/careers/applicant-privacy-policy/) · [Official search](https://jobs.nvidia.com/) |
+| Autodesk | Candidate notice and acceptable-use material do not establish CXS permission for the recruitment system. | Autodesk documents recruiting communications and a talent community. [Candidate notice](https://www.autodesk.com/company/legal-notices-trademarks/privacy-statement/candidate-notice) · [Careers FAQ](https://www.autodesk.com/careers/faq) |
+| Barclays | Public employer careers and alerts are available, with no verified machine-readable inventory grant established. | The official Pune jobs site offers category and location email alerts. [Pune careers and alerts](https://search.jobs.barclays/location/pune-jobs/13015/1269750-1264418-1259229/4/9) |
+| Boeing | Boeing publishes corporate site terms. Their application to an external Workday tenant is unverified. | [Corporate site terms](https://www.boeing.com/terms-of-submission-and-privacy-policy/site-terms) · [India careers](https://jobs.boeing.com/location/india-jobs/185-18469/1269750/2) |
+| Wells Fargo | Candidate information and FAQ do not establish a permitted machine-readable inventory for JobRadar. | [Careers FAQ](https://www.wellsfargojobs.com/en/frequently-asked-questions/) |
+| Visa | Visa publishes an alternative employer board. The prior SmartRecruiters API robots restriction still applies, and no permitted inventory route was verified. | [Visa corporate careers](https://corporate.visa.com/content/VISA/visacorporate/global/en/home/careers.html) · [Official alternative board](https://careers.smartrecruiters.com/Visa/) |
+| Walmart consumer website | Its terms are specific evidence for the consumer surface. Applicability to the employer's Workday tenant is unresolved. | [Walmart site terms](https://www.walmart.com/help/article/walmart-com-terms-of-use/3b75080af40340d6bbd596f116fae5a0) |
+
+No specific employer feed or CXS endpoint with verified permission for JobRadar was identified. A vacancy appearing in a search index or public HTML does not establish a distribution license. Two individually indexed postings on Barclays and Boeing returned 404 when opened, so the indexed records were excluded from any live vacancy count. The remaining production rows have no new authorization determination. The live row identities from the diagnostic were unavailable locally, so this review cannot be mapped to every one of the 67 rows.
+
+## Offline alternative and URL repair
+
+`python -m jobradar workday-alert-links saved-alert.eml` extracts direct job links from a user-selected alert. It deduplicates locale variants for the same requisition path, accepts only a tenant/site present in the curated registry and strips query parameters. It performs no outbound requests. Results are leads with unknown publication dates and unverified availability. They are never inserted as open vacancies. The command also accepts a local CSV with an `official_url` column.
+
+Every curated Workday URL passed the tenant URL parser as part of the local check. The production diagnostic supplied no employer name for the invalid record. During an explicit bootstrap, a malformed inactive Workday URL can now be replaced with the official curated URL for the exact same employer domain, preserving its status and retry state. Unmatched rows are left for review. This does not claim a live row was repaired.
+
+**Actual vacancies fetched through JobRadar in this investigation: 0.** The code still requires verified permission before introducing direct CXS acquisition. No credentials, external services, or schedules are added by the offline command.
